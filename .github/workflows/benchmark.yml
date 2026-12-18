@@ -1,0 +1,116 @@
+name: Compute benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      expensive_release:
+        description: 'Optional public release tag in this benchmark repository'
+        required: false
+        type: string
+      expensive_sha256:
+        description: 'Required SHA-256 of the public expensive-linux-x86_64 release asset'
+        required: false
+        type: string
+      kernel_key:
+        description: 'Optional exact official Firecracker CI kernel key'
+        required: false
+        type: string
+      kernel_sha256:
+        description: 'SHA-256 matching the exact kernel key'
+        required: false
+        type: string
+      firecracker_archive_sha256:
+        description: 'Optional exact SHA-256 of the v1.18.0 release archive'
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/benchmark.yml'
+      - 'bench/**'
+      - 'guest/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compute-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      EXPENSIVE_RELEASE: ${{ inputs.expensive_release }}
+      EXPENSIVE_SHA256: ${{ inputs.expensive_sha256 }}
+      KERNEL_KEY: ${{ inputs.kernel_key }}
+      KERNEL_SHA256: ${{ inputs.kernel_sha256 }}
+      FIRECRACKER_ARCHIVE_SHA256: ${{ inputs.firecracker_archive_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify host and real KVM execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; cat /etc/os-release; } | tee evidence/host.txt
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/kvm-probe
+          timeout 15s /tmp/kvm-probe | tee evidence/kvm.json
+      - name: Prepare public artifacts and deterministic guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--out assets --version v1.18.0)
+          if [[ -n "$KERNEL_KEY" || -n "$KERNEL_SHA256" ]]; then
+            args+=(--kernel-key "$KERNEL_KEY" --kernel-sha "$KERNEL_SHA256")
+          fi
+          if [[ -n "$FIRECRACKER_ARCHIVE_SHA256" ]]; then
+            args+=(--firecracker-sha "$FIRECRACKER_ARCHIVE_SHA256")
+          fi
+          python3 bench/fetch.py "${args[@]}" | tee evidence/artifacts.json
+          python3 guest/build.py --out assets
+          sha256sum assets/init assets/initramfs.cpio | tee evidence/guest.sha256
+          cc --version | tee evidence/compiler.txt
+      - name: Qualify optional public Expensive release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$EXPENSIVE_RELEASE" && -z "$EXPENSIVE_SHA256" ]]; then
+            echo "Firecracker baseline only; no public Expensive binary supplied."
+            exit 0
+          fi
+          [[ "$EXPENSIVE_RELEASE" =~ ^[A-Za-z0-9._-]+$ ]]
+          [[ "$EXPENSIVE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+          curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
+            "https://github.com/piperland/expensive-bench/releases/download/$EXPENSIVE_RELEASE/expensive-linux-x86_64" \
+            --output assets/expensive
+          printf '%s  %s\n' "${EXPENSIVE_SHA256,,}" assets/expensive | sha256sum -c
+          chmod 755 assets/expensive
+          timeout 20s assets/expensive doctor --json | tee evidence/expensive-doctor.json
+      - name: Run full bounded comparison matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--kernel assets/vmlinux --initramfs assets/initramfs.cpio
+                --firecracker assets/firecracker --native assets/init
+                --out evidence/results --iterations 3 --density-batches 2)
+          if [[ -n "$EXPENSIVE_RELEASE" ]]; then
+            args+=(--expensive assets/expensive --expensive-sha "$EXPENSIVE_SHA256")
+          fi
+          python3 bench/run.py "${args[@]}" | tee evidence/summary.json
+      - name: Preserve raw benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: compute-benchmark-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
