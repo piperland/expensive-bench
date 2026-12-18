@@ -1,0 +1,3823 @@
+{
+  "schema_version": 1,
+  "seed": 137,
+  "memory_mib": 128,
+  "vcpus": 1,
+  "host_uname": [
+    "Linux",
+    "runnervmdxvd2",
+    "7.0.0-1020-azure",
+    "#21~24.04.2-Ubuntu SMP PREEMPT Tue Nov 10 01:36:36 UTC 2026",
+    "x86_64"
+  ],
+  "profiles": {
+    "baseline": "console=ttyS0 reboot=k panic=1 quiet rdinit=/init",
+    "pci_off": "console=ttyS0 reboot=k panic=1 quiet rdinit=/init pci=off",
+    "nomodules": "console=ttyS0 reboot=k panic=1 quiet rdinit=/init nomodules",
+    "trust_cpu": "console=ttyS0 reboot=k panic=1 quiet rdinit=/init random.trust_cpu=on",
+    "optimized": "console=ttyS0 reboot=k panic=1 quiet rdinit=/init pci=off nomodules random.trust_cpu=on"
+  },
+  "inputs": {
+    "kernel": {
+      "path": "/home/runner/work/expensive-bench/expensive-bench/assets/vmlinux",
+      "sha256": "008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4"
+    },
+    "initramfs": {
+      "path": "/home/runner/work/expensive-bench/expensive-bench/assets/initramfs.cpio",
+      "sha256": "3a7bbb53462ff0305222042ebfa9e7997d911f23972659d1c2584ffa370c325d"
+    },
+    "firecracker": {
+      "path": "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+      "sha256": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
+    },
+    "native": {
+      "path": "/home/runner/work/expensive-bench/expensive-bench/assets/init",
+      "sha256": "4408fe288e1d4f644c65f235af6569c131c8cfb0df0040a36c4a284e0fbfbd00"
+    }
+  },
+  "warmups": [
+    {
+      "target": "native",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 496,
+        "rss_kib": 496,
+        "smaps_rss_kib": 728,
+        "pss_kib": 720
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 1.282182,
+      "ready_ms": 0.603417,
+      "result_ms": 0.88181,
+      "done_ms": 0.88181,
+      "guest_work_ns": 287146,
+      "cpu_user_ms": 0.78,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.78,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/warmup-baseline-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47744,
+        "rss_kib": 47744,
+        "smaps_rss_kib": 47744,
+        "pss_kib": 47732
+      },
+      "memory_samples": 64,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 693.15327,
+      "ready_ms": 255.848919,
+      "result_ms": 256.905561,
+      "done_ms": 257.198707,
+      "guest_work_ns": 270771,
+      "cpu_user_ms": 222.056,
+      "cpu_system_ms": 42.391999999999996,
+      "cpu_total_ms": 264.44800000000004,
+      "wait4_maxrss_kib": 47508
+    },
+    {
+      "target": "native",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 248,
+        "rss_kib": 248,
+        "smaps_rss_kib": 564,
+        "pss_kib": 564
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.66363,
+      "ready_ms": 0.329487,
+      "result_ms": 0.603972,
+      "done_ms": 0.603972,
+      "guest_work_ns": 270760,
+      "cpu_user_ms": 0.588,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.588,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/warmup-pci_off-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47352,
+        "rss_kib": 47352,
+        "smaps_rss_kib": 47352,
+        "pss_kib": 47340
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 685.10418,
+      "ready_ms": 250.397908,
+      "result_ms": 251.445015,
+      "done_ms": 251.740161,
+      "guest_work_ns": 270771,
+      "cpu_user_ms": 226.653,
+      "cpu_system_ms": 31.366999999999997,
+      "cpu_total_ms": 258.02,
+      "wait4_maxrss_kib": 47116
+    },
+    {
+      "target": "native",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 496,
+        "pss_kib": 496
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.663361,
+      "ready_ms": 0.327615,
+      "result_ms": 0.602721,
+      "done_ms": 0.602721,
+      "guest_work_ns": 270750,
+      "cpu_user_ms": 0.596,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.596,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/warmup-nomodules-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47676,
+        "rss_kib": 47676,
+        "smaps_rss_kib": 47676,
+        "pss_kib": 47664
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 681.713724,
+      "ready_ms": 255.018016,
+      "result_ms": 256.070501,
+      "done_ms": 256.404445,
+      "guest_work_ns": 270761,
+      "cpu_user_ms": 228.77,
+      "cpu_system_ms": 34.416,
+      "cpu_total_ms": 263.186,
+      "wait4_maxrss_kib": 47244
+    },
+    {
+      "target": "firecracker",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/warmup-trust_cpu-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47596,
+        "rss_kib": 47596,
+        "smaps_rss_kib": 47596,
+        "pss_kib": 47584
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 683.168025,
+      "ready_ms": 252.678762,
+      "result_ms": 253.814672,
+      "done_ms": 254.084092,
+      "guest_work_ns": 381856,
+      "cpu_user_ms": 225.49099999999999,
+      "cpu_system_ms": 29.063,
+      "cpu_total_ms": 254.554,
+      "wait4_maxrss_kib": 47244
+    },
+    {
+      "target": "native",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 628,
+        "pss_kib": 628
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.858094,
+      "ready_ms": 0.514905,
+      "result_ms": 0.79464,
+      "done_ms": 0.79464,
+      "guest_work_ns": 270782,
+      "cpu_user_ms": 0.748,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.748,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "native",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 560,
+        "pss_kib": 560
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.684868,
+      "ready_ms": 0.349279,
+      "result_ms": 0.623877,
+      "done_ms": 0.623877,
+      "guest_work_ns": 270772,
+      "cpu_user_ms": 0.611,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.611,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/warmup-optimized-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47628,
+        "rss_kib": 47628,
+        "smaps_rss_kib": 47628,
+        "pss_kib": 47616
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 688.911505,
+      "ready_ms": 258.811615,
+      "result_ms": 260.035352,
+      "done_ms": 260.096093,
+      "guest_work_ns": 285002,
+      "cpu_user_ms": 227.55299999999997,
+      "cpu_system_ms": 36.247,
+      "cpu_total_ms": 263.79999999999995,
+      "wait4_maxrss_kib": 47372
+    }
+  ],
+  "samples": [
+    {
+      "target": "native",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 560,
+        "pss_kib": 560
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.847436,
+      "ready_ms": 0.487627,
+      "result_ms": 0.765659,
+      "done_ms": 0.765659,
+      "guest_work_ns": 270781,
+      "cpu_user_ms": 0.719,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.719,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/baseline-00-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47536,
+        "rss_kib": 47536,
+        "smaps_rss_kib": 47536,
+        "pss_kib": 47524
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 689.083383,
+      "ready_ms": 250.846655,
+      "result_ms": 251.922706,
+      "done_ms": 252.23008,
+      "guest_work_ns": 270771,
+      "cpu_user_ms": 217.587,
+      "cpu_system_ms": 40.29299999999999,
+      "cpu_total_ms": 257.88,
+      "wait4_maxrss_kib": 47244
+    },
+    {
+      "target": "firecracker",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/baseline-01-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47736,
+        "rss_kib": 47736,
+        "smaps_rss_kib": 47736,
+        "pss_kib": 47724
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 691.726839,
+      "ready_ms": 252.099563,
+      "result_ms": 253.189594,
+      "done_ms": 253.498,
+      "guest_work_ns": 285763,
+      "cpu_user_ms": 219.791,
+      "cpu_system_ms": 39.501000000000005,
+      "cpu_total_ms": 259.292,
+      "wait4_maxrss_kib": 47372
+    },
+    {
+      "target": "native",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 496,
+        "pss_kib": 496
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.856726,
+      "ready_ms": 0.513028,
+      "result_ms": 0.793623,
+      "done_ms": 0.793623,
+      "guest_work_ns": 270771,
+      "cpu_user_ms": 0.0,
+      "cpu_system_ms": 0.748,
+      "cpu_total_ms": 0.748,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/baseline-02-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47392,
+        "rss_kib": 47392,
+        "smaps_rss_kib": 47392,
+        "pss_kib": 47380
+      },
+      "memory_samples": 65,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 712.47913,
+      "ready_ms": 274.798616,
+      "result_ms": 275.889538,
+      "done_ms": 276.082894,
+      "guest_work_ns": 296559,
+      "cpu_user_ms": 241.91,
+      "cpu_system_ms": 33.124,
+      "cpu_total_ms": 275.034,
+      "wait4_maxrss_kib": 47252
+    },
+    {
+      "target": "native",
+      "profile": "baseline",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 248,
+        "rss_kib": 248,
+        "smaps_rss_kib": 564,
+        "pss_kib": 564
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.839931,
+      "ready_ms": 0.475953,
+      "result_ms": 0.777279,
+      "done_ms": 0.777279,
+      "guest_work_ns": 293544,
+      "cpu_user_ms": 0.73,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.73,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "native",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 628,
+        "pss_kib": 628
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.83212,
+      "ready_ms": 0.478327,
+      "result_ms": 0.769587,
+      "done_ms": 0.769587,
+      "guest_work_ns": 282657,
+      "cpu_user_ms": 0.721,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.721,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/pci_off-00-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47624,
+        "rss_kib": 47624,
+        "smaps_rss_kib": 47624,
+        "pss_kib": 47612
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 684.266714,
+      "ready_ms": 250.799727,
+      "result_ms": 251.859223,
+      "done_ms": 252.157254,
+      "guest_work_ns": 270781,
+      "cpu_user_ms": 221.12199999999999,
+      "cpu_system_ms": 36.515,
+      "cpu_total_ms": 257.637,
+      "wait4_maxrss_kib": 47244
+    },
+    {
+      "target": "firecracker",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/pci_off-01-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47372,
+        "rss_kib": 47372,
+        "smaps_rss_kib": 47372,
+        "pss_kib": 47360
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 679.638388,
+      "ready_ms": 246.883088,
+      "result_ms": 247.898638,
+      "done_ms": 248.165232,
+      "guest_work_ns": 270761,
+      "cpu_user_ms": 221.47499999999997,
+      "cpu_system_ms": 33.919,
+      "cpu_total_ms": 255.39399999999995,
+      "wait4_maxrss_kib": 46988
+    },
+    {
+      "target": "native",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 496,
+        "pss_kib": 496
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.830117,
+      "ready_ms": 0.488943,
+      "result_ms": 0.767264,
+      "done_ms": 0.767264,
+      "guest_work_ns": 270770,
+      "cpu_user_ms": 0.0,
+      "cpu_system_ms": 0.726,
+      "cpu_total_ms": 0.726,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/pci_off-02-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47612,
+        "rss_kib": 47612,
+        "smaps_rss_kib": 47612,
+        "pss_kib": 47600
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 685.098933,
+      "ready_ms": 244.866398,
+      "result_ms": 245.920736,
+      "done_ms": 246.230644,
+      "guest_work_ns": 286224,
+      "cpu_user_ms": 215.541,
+      "cpu_system_ms": 38.273,
+      "cpu_total_ms": 253.814,
+      "wait4_maxrss_kib": 47372
+    },
+    {
+      "target": "native",
+      "profile": "pci_off",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 496,
+        "pss_kib": 496
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.843267,
+      "ready_ms": 0.483996,
+      "result_ms": 0.761946,
+      "done_ms": 0.761946,
+      "guest_work_ns": 270760,
+      "cpu_user_ms": 0.0,
+      "cpu_system_ms": 0.731,
+      "cpu_total_ms": 0.731,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/nomodules-00-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47368,
+        "rss_kib": 47368,
+        "smaps_rss_kib": 47368,
+        "pss_kib": 47356
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 681.172706,
+      "ready_ms": 246.341413,
+      "result_ms": 247.94973,
+      "done_ms": 247.94973,
+      "guest_work_ns": 270761,
+      "cpu_user_ms": 218.26199999999997,
+      "cpu_system_ms": 37.044000000000004,
+      "cpu_total_ms": 255.30599999999998,
+      "wait4_maxrss_kib": 46988
+    },
+    {
+      "target": "native",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 628,
+        "pss_kib": 628
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.847864,
+      "ready_ms": 0.484997,
+      "result_ms": 0.78455,
+      "done_ms": 0.78455,
+      "guest_work_ns": 293083,
+      "cpu_user_ms": 0.7369999999999999,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.7369999999999999,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/nomodules-01-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47680,
+        "rss_kib": 47680,
+        "smaps_rss_kib": 47680,
+        "pss_kib": 47668
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 683.976795,
+      "ready_ms": 250.801605,
+      "result_ms": 251.859017,
+      "done_ms": 252.833387,
+      "guest_work_ns": 270771,
+      "cpu_user_ms": 222.338,
+      "cpu_system_ms": 35.371,
+      "cpu_total_ms": 257.70899999999995,
+      "wait4_maxrss_kib": 47372
+    },
+    {
+      "target": "native",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 628,
+        "pss_kib": 628
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.828986,
+      "ready_ms": 0.487932,
+      "result_ms": 0.767485,
+      "done_ms": 0.767485,
+      "guest_work_ns": 270770,
+      "cpu_user_ms": 0.723,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.723,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/nomodules-02-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47356,
+        "rss_kib": 47356,
+        "smaps_rss_kib": 47356,
+        "pss_kib": 47344
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 687.337687,
+      "ready_ms": 248.538635,
+      "result_ms": 249.590815,
+      "done_ms": 249.886055,
+      "guest_work_ns": 270781,
+      "cpu_user_ms": 217.92999999999998,
+      "cpu_system_ms": 38.516999999999996,
+      "cpu_total_ms": 256.447,
+      "wait4_maxrss_kib": 47116
+    },
+    {
+      "target": "native",
+      "profile": "nomodules",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 496,
+        "pss_kib": 496
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.848323,
+      "ready_ms": 0.482142,
+      "result_ms": 0.760916,
+      "done_ms": 0.760916,
+      "guest_work_ns": 270782,
+      "cpu_user_ms": 0.0,
+      "cpu_system_ms": 0.7419999999999999,
+      "cpu_total_ms": 0.7419999999999999,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "native",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 248,
+        "rss_kib": 248,
+        "smaps_rss_kib": 564,
+        "pss_kib": 564
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.690755,
+      "ready_ms": 0.332083,
+      "result_ms": 0.632138,
+      "done_ms": 0.632138,
+      "guest_work_ns": 294457,
+      "cpu_user_ms": 0.6219999999999999,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.6219999999999999,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/trust_cpu-00-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47564,
+        "rss_kib": 47564,
+        "smaps_rss_kib": 47564,
+        "pss_kib": 47552
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 685.952352,
+      "ready_ms": 255.293338,
+      "result_ms": 256.805173,
+      "done_ms": 256.805173,
+      "guest_work_ns": 295407,
+      "cpu_user_ms": 223.637,
+      "cpu_system_ms": 39.465,
+      "cpu_total_ms": 263.102,
+      "wait4_maxrss_kib": 47116
+    },
+    {
+      "target": "firecracker",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/trust_cpu-01-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47364,
+        "rss_kib": 47364,
+        "smaps_rss_kib": 47364,
+        "pss_kib": 47352
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 683.887484,
+      "ready_ms": 251.066033,
+      "result_ms": 252.129392,
+      "done_ms": 252.428406,
+      "guest_work_ns": 286083,
+      "cpu_user_ms": 225.183,
+      "cpu_system_ms": 35.184,
+      "cpu_total_ms": 260.367,
+      "wait4_maxrss_kib": 47248
+    },
+    {
+      "target": "native",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 560,
+        "pss_kib": 560
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.859707,
+      "ready_ms": 0.51837,
+      "result_ms": 0.796353,
+      "done_ms": 0.796353,
+      "guest_work_ns": 270762,
+      "cpu_user_ms": 0.0,
+      "cpu_system_ms": 0.75,
+      "cpu_total_ms": 0.75,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/trust_cpu-02-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47320,
+        "rss_kib": 47320,
+        "smaps_rss_kib": 47320,
+        "pss_kib": 47308
+      },
+      "memory_samples": 62,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 682.044946,
+      "ready_ms": 248.94005,
+      "result_ms": 249.999072,
+      "done_ms": 250.299078,
+      "guest_work_ns": 286624,
+      "cpu_user_ms": 217.53399999999996,
+      "cpu_system_ms": 37.26199999999999,
+      "cpu_total_ms": 254.79599999999996,
+      "wait4_maxrss_kib": 46860
+    },
+    {
+      "target": "native",
+      "profile": "trust_cpu",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 248,
+        "rss_kib": 248,
+        "smaps_rss_kib": 632,
+        "pss_kib": 632
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.849041,
+      "ready_ms": 0.50563,
+      "result_ms": 0.784054,
+      "done_ms": 0.784054,
+      "guest_work_ns": 270772,
+      "cpu_user_ms": 0.731,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.731,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "native",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 248,
+        "rss_kib": 248,
+        "smaps_rss_kib": 564,
+        "pss_kib": 564
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.842141,
+      "ready_ms": 0.499542,
+      "result_ms": 0.777585,
+      "done_ms": 0.777585,
+      "guest_work_ns": 270772,
+      "cpu_user_ms": 0.7279999999999999,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.7279999999999999,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/optimized-00-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47372,
+        "rss_kib": 47372,
+        "smaps_rss_kib": 47372,
+        "pss_kib": 47360
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 682.837309,
+      "ready_ms": 251.294527,
+      "result_ms": 252.458125,
+      "done_ms": 252.580747,
+      "guest_work_ns": 296749,
+      "cpu_user_ms": 220.48,
+      "cpu_system_ms": 35.236,
+      "cpu_total_ms": 255.716,
+      "wait4_maxrss_kib": 47252
+    },
+    {
+      "target": "native",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 240,
+        "rss_kib": 240,
+        "smaps_rss_kib": 488,
+        "pss_kib": 488
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.876371,
+      "ready_ms": 0.51863,
+      "result_ms": 0.810734,
+      "done_ms": 0.810734,
+      "guest_work_ns": 283090,
+      "cpu_user_ms": 0.753,
+      "cpu_system_ms": 0.0,
+      "cpu_total_ms": 0.753,
+      "wait4_maxrss_kib": 20164
+    },
+    {
+      "target": "firecracker",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/optimized-01-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 48004,
+        "rss_kib": 48004,
+        "smaps_rss_kib": 48004,
+        "pss_kib": 47992
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 689.813824,
+      "ready_ms": 250.820437,
+      "result_ms": 252.286434,
+      "done_ms": 252.286434,
+      "guest_work_ns": 272614,
+      "cpu_user_ms": 226.108,
+      "cpu_system_ms": 32.157,
+      "cpu_total_ms": 258.26500000000004,
+      "wait4_maxrss_kib": 47628
+    },
+    {
+      "target": "firecracker",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+        "--no-api",
+        "--config-file",
+        "/home/runner/work/expensive-bench/expensive-bench/evidence/results/optimized-02-firecracker/firecracker.json"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 47368,
+        "rss_kib": 47368,
+        "smaps_rss_kib": 47368,
+        "pss_kib": 47356
+      },
+      "memory_samples": 63,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 681.582711,
+      "ready_ms": 248.548824,
+      "result_ms": 249.649699,
+      "done_ms": 249.943415,
+      "guest_work_ns": 295788,
+      "cpu_user_ms": 213.774,
+      "cpu_system_ms": 42.351,
+      "cpu_total_ms": 256.125,
+      "wait4_maxrss_kib": 47116
+    },
+    {
+      "target": "native",
+      "profile": "optimized",
+      "command": [
+        "/home/runner/work/expensive-bench/expensive-bench/assets/init"
+      ],
+      "marker_order": [
+        "ready",
+        "result",
+        "done"
+      ],
+      "peak_sampled_memory_kib": {
+        "hwm_kib": 244,
+        "rss_kib": 244,
+        "smaps_rss_kib": 492,
+        "pss_kib": 492
+      },
+      "memory_samples": 1,
+      "status": "PASS",
+      "exit_code": 0,
+      "full_lifecycle_ms": 0.858656,
+      "ready_ms": 0.498811,
+      "result_ms": 0.777535,
+      "done_ms": 0.777535,
+      "guest_work_ns": 270762,
+      "cpu_user_ms": 0.0,
+      "cpu_system_ms": 0.743,
+      "cpu_total_ms": 0.743,
+      "wait4_maxrss_kib": 20164
+    }
+  ],
+  "density_batches": [
+    {
+      "target": "firecracker",
+      "concurrency": 1,
+      "batch": 0,
+      "wall_ms": 683.151566,
+      "summary": {
+        "passed": 1,
+        "total": 1,
+        "failed": 0,
+        "ready_ms": {
+          "n": 1,
+          "median": 245.759572,
+          "p95_nearest_rank": 245.759572,
+          "min": 245.759572,
+          "max": 245.759572
+        },
+        "result_ms": {
+          "n": 1,
+          "median": 246.810413,
+          "p95_nearest_rank": 246.810413,
+          "min": 246.810413,
+          "max": 246.810413
+        },
+        "full_lifecycle_ms": {
+          "n": 1,
+          "median": 681.677767,
+          "p95_nearest_rank": 681.677767,
+          "min": 681.677767,
+          "max": 681.677767
+        },
+        "guest_work_ns": {
+          "n": 1,
+          "median": 270771,
+          "p95_nearest_rank": 270771,
+          "min": 270771,
+          "max": 270771
+        },
+        "cpu_user_ms": {
+          "n": 1,
+          "median": 213.841,
+          "p95_nearest_rank": 213.841,
+          "min": 213.841,
+          "max": 213.841
+        },
+        "cpu_system_ms": {
+          "n": 1,
+          "median": 38.33,
+          "p95_nearest_rank": 38.33,
+          "min": 38.33,
+          "max": 38.33
+        },
+        "cpu_total_ms": {
+          "n": 1,
+          "median": 252.171,
+          "p95_nearest_rank": 252.171,
+          "min": 252.171,
+          "max": 252.171
+        },
+        "wait4_maxrss_kib": {
+          "n": 1,
+          "median": 47628,
+          "p95_nearest_rank": 47628,
+          "min": 47628,
+          "max": 47628
+        },
+        "peak_sampled_rss_kib": {
+          "n": 1,
+          "median": 47912,
+          "max": 47912
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 1,
+          "median": 47912,
+          "max": 47912
+        },
+        "peak_sampled_pss_kib": {
+          "n": 1,
+          "median": 47900,
+          "max": 47900
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 1,
+          "median": 47912,
+          "max": 47912
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-1-0-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47912,
+            "rss_kib": 47912,
+            "smaps_rss_kib": 47912,
+            "pss_kib": 47900
+          },
+          "memory_samples": 62,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 681.677767,
+          "ready_ms": 245.759572,
+          "result_ms": 246.810413,
+          "done_ms": 247.103909,
+          "guest_work_ns": 270771,
+          "cpu_user_ms": 213.841,
+          "cpu_system_ms": 38.33,
+          "cpu_total_ms": 252.171,
+          "wait4_maxrss_kib": 47628
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 1,
+      "batch": 1,
+      "wall_ms": 685.949661,
+      "summary": {
+        "passed": 1,
+        "total": 1,
+        "failed": 0,
+        "ready_ms": {
+          "n": 1,
+          "median": 249.554924,
+          "p95_nearest_rank": 249.554924,
+          "min": 249.554924,
+          "max": 249.554924
+        },
+        "result_ms": {
+          "n": 1,
+          "median": 250.506527,
+          "p95_nearest_rank": 250.506527,
+          "min": 250.506527,
+          "max": 250.506527
+        },
+        "full_lifecycle_ms": {
+          "n": 1,
+          "median": 685.398072,
+          "p95_nearest_rank": 685.398072,
+          "min": 685.398072,
+          "max": 685.398072
+        },
+        "guest_work_ns": {
+          "n": 1,
+          "median": 270761,
+          "p95_nearest_rank": 270761,
+          "min": 270761,
+          "max": 270761
+        },
+        "cpu_user_ms": {
+          "n": 1,
+          "median": 208.07899999999998,
+          "p95_nearest_rank": 208.07899999999998,
+          "min": 208.07899999999998,
+          "max": 208.07899999999998
+        },
+        "cpu_system_ms": {
+          "n": 1,
+          "median": 49.494,
+          "p95_nearest_rank": 49.494,
+          "min": 49.494,
+          "max": 49.494
+        },
+        "cpu_total_ms": {
+          "n": 1,
+          "median": 257.573,
+          "p95_nearest_rank": 257.573,
+          "min": 257.573,
+          "max": 257.573
+        },
+        "wait4_maxrss_kib": {
+          "n": 1,
+          "median": 47116,
+          "p95_nearest_rank": 47116,
+          "min": 47116,
+          "max": 47116
+        },
+        "peak_sampled_rss_kib": {
+          "n": 1,
+          "median": 47372,
+          "max": 47372
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 1,
+          "median": 47372,
+          "max": 47372
+        },
+        "peak_sampled_pss_kib": {
+          "n": 1,
+          "median": 47360,
+          "max": 47360
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 1,
+          "median": 47372,
+          "max": 47372
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-1-1-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47372,
+            "rss_kib": 47372,
+            "smaps_rss_kib": 47372,
+            "pss_kib": 47360
+          },
+          "memory_samples": 62,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 685.398072,
+          "ready_ms": 249.554924,
+          "result_ms": 250.506527,
+          "done_ms": 250.763498,
+          "guest_work_ns": 270761,
+          "cpu_user_ms": 208.07899999999998,
+          "cpu_system_ms": 49.494,
+          "cpu_total_ms": 257.573,
+          "wait4_maxrss_kib": 47116
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 2,
+      "batch": 0,
+      "wall_ms": 691.933207,
+      "summary": {
+        "passed": 2,
+        "total": 2,
+        "failed": 0,
+        "ready_ms": {
+          "n": 2,
+          "median": 254.6748415,
+          "p95_nearest_rank": 255.010245,
+          "min": 254.339438,
+          "max": 255.010245
+        },
+        "result_ms": {
+          "n": 2,
+          "median": 255.952694,
+          "p95_nearest_rank": 256.41437,
+          "min": 255.491018,
+          "max": 256.41437
+        },
+        "full_lifecycle_ms": {
+          "n": 2,
+          "median": 687.208399,
+          "p95_nearest_rank": 691.124059,
+          "min": 683.292739,
+          "max": 691.124059
+        },
+        "guest_work_ns": {
+          "n": 2,
+          "median": 338982.0,
+          "p95_nearest_rank": 407183,
+          "min": 270781,
+          "max": 407183
+        },
+        "cpu_user_ms": {
+          "n": 2,
+          "median": 218.0765,
+          "p95_nearest_rank": 223.078,
+          "min": 213.075,
+          "max": 223.078
+        },
+        "cpu_system_ms": {
+          "n": 2,
+          "median": 44.973,
+          "p95_nearest_rank": 48.561,
+          "min": 41.385,
+          "max": 48.561
+        },
+        "cpu_total_ms": {
+          "n": 2,
+          "median": 263.04949999999997,
+          "p95_nearest_rank": 264.463,
+          "min": 261.63599999999997,
+          "max": 264.463
+        },
+        "wait4_maxrss_kib": {
+          "n": 2,
+          "median": 47182.0,
+          "p95_nearest_rank": 47244,
+          "min": 47120,
+          "max": 47244
+        },
+        "peak_sampled_rss_kib": {
+          "n": 2,
+          "median": 47446.0,
+          "max": 47548
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 2,
+          "median": 47446.0,
+          "max": 47548
+        },
+        "peak_sampled_pss_kib": {
+          "n": 2,
+          "median": 46152.0,
+          "max": 46254
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 2,
+          "median": 47446.0,
+          "max": 47548
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-2-0-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47548,
+            "rss_kib": 47548,
+            "smaps_rss_kib": 47548,
+            "pss_kib": 46254
+          },
+          "memory_samples": 63,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 683.292739,
+          "ready_ms": 254.339438,
+          "result_ms": 255.491018,
+          "done_ms": 256.95963,
+          "guest_work_ns": 270781,
+          "cpu_user_ms": 213.075,
+          "cpu_system_ms": 48.561,
+          "cpu_total_ms": 261.63599999999997,
+          "wait4_maxrss_kib": 47244
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-2-0-firecracker-1/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47344,
+            "rss_kib": 47344,
+            "smaps_rss_kib": 47344,
+            "pss_kib": 46050
+          },
+          "memory_samples": 63,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 691.124059,
+          "ready_ms": 255.010245,
+          "result_ms": 256.41437,
+          "done_ms": 257.109483,
+          "guest_work_ns": 407183,
+          "cpu_user_ms": 223.078,
+          "cpu_system_ms": 41.385,
+          "cpu_total_ms": 264.463,
+          "wait4_maxrss_kib": 47120
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 2,
+      "batch": 1,
+      "wall_ms": 688.651255,
+      "summary": {
+        "passed": 2,
+        "total": 2,
+        "failed": 0,
+        "ready_ms": {
+          "n": 2,
+          "median": 255.731878,
+          "p95_nearest_rank": 257.236761,
+          "min": 254.226995,
+          "max": 257.236761
+        },
+        "result_ms": {
+          "n": 2,
+          "median": 256.81087149999996,
+          "p95_nearest_rank": 258.184534,
+          "min": 255.437209,
+          "max": 258.184534
+        },
+        "full_lifecycle_ms": {
+          "n": 2,
+          "median": 685.172952,
+          "p95_nearest_rank": 687.938317,
+          "min": 682.407587,
+          "max": 687.938317
+        },
+        "guest_work_ns": {
+          "n": 2,
+          "median": 432365.0,
+          "p95_nearest_rank": 593959,
+          "min": 270771,
+          "max": 593959
+        },
+        "cpu_user_ms": {
+          "n": 2,
+          "median": 222.95,
+          "p95_nearest_rank": 224.087,
+          "min": 221.813,
+          "max": 224.087
+        },
+        "cpu_system_ms": {
+          "n": 2,
+          "median": 39.6665,
+          "p95_nearest_rank": 43.157999999999994,
+          "min": 36.175,
+          "max": 43.157999999999994
+        },
+        "cpu_total_ms": {
+          "n": 2,
+          "median": 262.6165,
+          "p95_nearest_rank": 264.97099999999995,
+          "min": 260.262,
+          "max": 264.97099999999995
+        },
+        "wait4_maxrss_kib": {
+          "n": 2,
+          "median": 47310.0,
+          "p95_nearest_rank": 47504,
+          "min": 47116,
+          "max": 47504
+        },
+        "peak_sampled_rss_kib": {
+          "n": 2,
+          "median": 47618.0,
+          "max": 47832
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 2,
+          "median": 47618.0,
+          "max": 47832
+        },
+        "peak_sampled_pss_kib": {
+          "n": 2,
+          "median": 46324.0,
+          "max": 46538
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 2,
+          "median": 47618.0,
+          "max": 47832
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-2-1-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47404,
+            "rss_kib": 47404,
+            "smaps_rss_kib": 47404,
+            "pss_kib": 46110
+          },
+          "memory_samples": 63,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 682.407587,
+          "ready_ms": 257.236761,
+          "result_ms": 258.184534,
+          "done_ms": 258.569819,
+          "guest_work_ns": 593959,
+          "cpu_user_ms": 221.813,
+          "cpu_system_ms": 43.157999999999994,
+          "cpu_total_ms": 264.97099999999995,
+          "wait4_maxrss_kib": 47116
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-2-1-firecracker-1/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47832,
+            "rss_kib": 47832,
+            "smaps_rss_kib": 47832,
+            "pss_kib": 46538
+          },
+          "memory_samples": 62,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 687.938317,
+          "ready_ms": 254.226995,
+          "result_ms": 255.437209,
+          "done_ms": 255.779299,
+          "guest_work_ns": 270771,
+          "cpu_user_ms": 224.087,
+          "cpu_system_ms": 36.175,
+          "cpu_total_ms": 260.262,
+          "wait4_maxrss_kib": 47504
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 4,
+      "batch": 0,
+      "wall_ms": 765.826358,
+      "summary": {
+        "passed": 4,
+        "total": 4,
+        "failed": 0,
+        "ready_ms": {
+          "n": 4,
+          "median": 394.684439,
+          "p95_nearest_rank": 404.761451,
+          "min": 384.522955,
+          "max": 404.761451
+        },
+        "result_ms": {
+          "n": 4,
+          "median": 395.7111545,
+          "p95_nearest_rank": 405.848612,
+          "min": 386.700271,
+          "max": 405.848612
+        },
+        "full_lifecycle_ms": {
+          "n": 4,
+          "median": 763.676292,
+          "p95_nearest_rank": 765.11073,
+          "min": 753.747471,
+          "max": 765.11073
+        },
+        "guest_work_ns": {
+          "n": 4,
+          "median": 429681.0,
+          "p95_nearest_rank": 623793,
+          "min": 270781,
+          "max": 623793
+        },
+        "cpu_user_ms": {
+          "n": 4,
+          "median": 323.3855,
+          "p95_nearest_rank": 328.065,
+          "min": 318.664,
+          "max": 328.065
+        },
+        "cpu_system_ms": {
+          "n": 4,
+          "median": 46.539500000000004,
+          "p95_nearest_rank": 49.614,
+          "min": 39.514,
+          "max": 49.614
+        },
+        "cpu_total_ms": {
+          "n": 4,
+          "median": 367.94949999999994,
+          "p95_nearest_rank": 373.247,
+          "min": 366.56100000000004,
+          "max": 373.247
+        },
+        "wait4_maxrss_kib": {
+          "n": 4,
+          "median": 47160.0,
+          "p95_nearest_rank": 47384,
+          "min": 46988,
+          "max": 47384
+        },
+        "peak_sampled_rss_kib": {
+          "n": 4,
+          "median": 47284.0,
+          "max": 47392
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 4,
+          "median": 47284.0,
+          "max": 47392
+        },
+        "peak_sampled_pss_kib": {
+          "n": 4,
+          "median": 45467.5,
+          "max": 45582
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 4,
+          "median": 47284.0,
+          "max": 47392
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-0-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47324,
+            "rss_kib": 47324,
+            "smaps_rss_kib": 47324,
+            "pss_kib": 45582
+          },
+          "memory_samples": 67,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 765.11073,
+          "ready_ms": 384.522955,
+          "result_ms": 386.700271,
+          "done_ms": 387.20263,
+          "guest_work_ns": 572888,
+          "cpu_user_ms": 328.065,
+          "cpu_system_ms": 45.182,
+          "cpu_total_ms": 373.247,
+          "wait4_maxrss_kib": 47192
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-0-firecracker-1/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47244,
+            "rss_kib": 47244,
+            "smaps_rss_kib": 47244,
+            "pss_kib": 45309
+          },
+          "memory_samples": 67,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 763.61135,
+          "ready_ms": 389.651436,
+          "result_ms": 390.373933,
+          "done_ms": 390.675933,
+          "guest_work_ns": 623793,
+          "cpu_user_ms": 318.664,
+          "cpu_system_ms": 47.897,
+          "cpu_total_ms": 366.56100000000004,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-0-firecracker-2/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47392,
+            "rss_kib": 47392,
+            "smaps_rss_kib": 47392,
+            "pss_kib": 45457
+          },
+          "memory_samples": 66,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 753.747471,
+          "ready_ms": 404.761451,
+          "result_ms": 405.848612,
+          "done_ms": 406.15632,
+          "guest_work_ns": 286474,
+          "cpu_user_ms": 327.679,
+          "cpu_system_ms": 39.514,
+          "cpu_total_ms": 367.193,
+          "wait4_maxrss_kib": 47384
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-0-firecracker-3/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47220,
+            "rss_kib": 47220,
+            "smaps_rss_kib": 47220,
+            "pss_kib": 45478
+          },
+          "memory_samples": 66,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 763.741234,
+          "ready_ms": 399.717442,
+          "result_ms": 401.048376,
+          "done_ms": 401.444536,
+          "guest_work_ns": 270781,
+          "cpu_user_ms": 319.092,
+          "cpu_system_ms": 49.614,
+          "cpu_total_ms": 368.70599999999996,
+          "wait4_maxrss_kib": 47128
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 4,
+      "batch": 1,
+      "wall_ms": 774.262508,
+      "summary": {
+        "passed": 4,
+        "total": 4,
+        "failed": 0,
+        "ready_ms": {
+          "n": 4,
+          "median": 390.860363,
+          "p95_nearest_rank": 413.843731,
+          "min": 378.906012,
+          "max": 413.843731
+        },
+        "result_ms": {
+          "n": 4,
+          "median": 393.1919095,
+          "p95_nearest_rank": 415.135867,
+          "min": 382.013795,
+          "max": 415.135867
+        },
+        "full_lifecycle_ms": {
+          "n": 4,
+          "median": 763.4776489999999,
+          "p95_nearest_rank": 773.004954,
+          "min": 754.155989,
+          "max": 773.004954
+        },
+        "guest_work_ns": {
+          "n": 4,
+          "median": 447202.0,
+          "p95_nearest_rank": 665486,
+          "min": 270781,
+          "max": 665486
+        },
+        "cpu_user_ms": {
+          "n": 4,
+          "median": 312.12149999999997,
+          "p95_nearest_rank": 320.714,
+          "min": 309.05899999999997,
+          "max": 320.714
+        },
+        "cpu_system_ms": {
+          "n": 4,
+          "median": 54.85249999999999,
+          "p95_nearest_rank": 57.452999999999996,
+          "min": 44.841,
+          "max": 57.452999999999996
+        },
+        "cpu_total_ms": {
+          "n": 4,
+          "median": 366.4309999999999,
+          "p95_nearest_rank": 367.59799999999996,
+          "min": 365.555,
+          "max": 367.59799999999996
+        },
+        "wait4_maxrss_kib": {
+          "n": 4,
+          "median": 47062.0,
+          "p95_nearest_rank": 47244,
+          "min": 46988,
+          "max": 47244
+        },
+        "peak_sampled_rss_kib": {
+          "n": 4,
+          "median": 47328.0,
+          "max": 47636
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 4,
+          "median": 47328.0,
+          "max": 47636
+        },
+        "peak_sampled_pss_kib": {
+          "n": 4,
+          "median": 45393.0,
+          "max": 47600
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 4,
+          "median": 47328.0,
+          "max": 47636
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-1-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47248,
+            "rss_kib": 47248,
+            "smaps_rss_kib": 47248,
+            "pss_kib": 45313
+          },
+          "memory_samples": 69,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 763.908043,
+          "ready_ms": 393.399253,
+          "result_ms": 396.741907,
+          "done_ms": 396.960562,
+          "guest_work_ns": 623623,
+          "cpu_user_ms": 312.07599999999996,
+          "cpu_system_ms": 54.273999999999994,
+          "cpu_total_ms": 366.34999999999997,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-1-firecracker-1/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47636,
+            "rss_kib": 47636,
+            "smaps_rss_kib": 47636,
+            "pss_kib": 47600
+          },
+          "memory_samples": 66,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 773.004954,
+          "ready_ms": 413.843731,
+          "result_ms": 415.135867,
+          "done_ms": 415.524596,
+          "guest_work_ns": 270781,
+          "cpu_user_ms": 320.714,
+          "cpu_system_ms": 44.841,
+          "cpu_total_ms": 365.555,
+          "wait4_maxrss_kib": 47244
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-1-firecracker-2/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47336,
+            "rss_kib": 47336,
+            "smaps_rss_kib": 47336,
+            "pss_kib": 45401
+          },
+          "memory_samples": 67,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 754.155989,
+          "ready_ms": 378.906012,
+          "result_ms": 382.013795,
+          "done_ms": 382.085812,
+          "guest_work_ns": 665486,
+          "cpu_user_ms": 309.05899999999997,
+          "cpu_system_ms": 57.452999999999996,
+          "cpu_total_ms": 366.51199999999994,
+          "wait4_maxrss_kib": 47124
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-4-1-firecracker-3/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47320,
+            "rss_kib": 47320,
+            "smaps_rss_kib": 47320,
+            "pss_kib": 45385
+          },
+          "memory_samples": 67,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 763.047255,
+          "ready_ms": 388.321473,
+          "result_ms": 389.641912,
+          "done_ms": 390.039054,
+          "guest_work_ns": 270781,
+          "cpu_user_ms": 312.167,
+          "cpu_system_ms": 55.431,
+          "cpu_total_ms": 367.59799999999996,
+          "wait4_maxrss_kib": 47000
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 8,
+      "batch": 0,
+      "wall_ms": 1136.846829,
+      "summary": {
+        "passed": 8,
+        "total": 8,
+        "failed": 0,
+        "ready_ms": {
+          "n": 8,
+          "median": 796.868019,
+          "p95_nearest_rank": 859.554004,
+          "min": 524.259164,
+          "max": 859.554004
+        },
+        "result_ms": {
+          "n": 8,
+          "median": 799.938957,
+          "p95_nearest_rank": 860.827493,
+          "min": 526.789657,
+          "max": 860.827493
+        },
+        "full_lifecycle_ms": {
+          "n": 8,
+          "median": 1014.3580405,
+          "p95_nearest_rank": 1131.305477,
+          "min": 867.517376,
+          "max": 1131.305477
+        },
+        "guest_work_ns": {
+          "n": 8,
+          "median": 570545.0,
+          "p95_nearest_rank": 626308,
+          "min": 270781,
+          "max": 626308
+        },
+        "cpu_user_ms": {
+          "n": 8,
+          "median": 316.69249999999994,
+          "p95_nearest_rank": 328.154,
+          "min": 311.82,
+          "max": 328.154
+        },
+        "cpu_system_ms": {
+          "n": 8,
+          "median": 45.549499999999995,
+          "p95_nearest_rank": 56.52799999999999,
+          "min": 39.728,
+          "max": 56.52799999999999
+        },
+        "cpu_total_ms": {
+          "n": 8,
+          "median": 363.0854999999999,
+          "p95_nearest_rank": 374.183,
+          "min": 357.88599999999997,
+          "max": 374.183
+        },
+        "wait4_maxrss_kib": {
+          "n": 8,
+          "median": 46988.0,
+          "p95_nearest_rank": 47248,
+          "min": 46924,
+          "max": 47248
+        },
+        "peak_sampled_rss_kib": {
+          "n": 8,
+          "median": 47276.0,
+          "max": 47524
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 8,
+          "median": 47276.0,
+          "max": 47524
+        },
+        "peak_sampled_pss_kib": {
+          "n": 8,
+          "median": 45342.0,
+          "max": 47228
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 8,
+          "median": 47276.0,
+          "max": 47524
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47216,
+            "rss_kib": 47216,
+            "smaps_rss_kib": 47216,
+            "pss_kib": 45902
+          },
+          "memory_samples": 82,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1066.350061,
+          "ready_ms": 859.554004,
+          "result_ms": 860.827493,
+          "done_ms": 861.191486,
+          "guest_work_ns": 270781,
+          "cpu_user_ms": 317.04099999999994,
+          "cpu_system_ms": 40.845,
+          "cpu_total_ms": 357.88599999999997,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-1/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47244,
+            "rss_kib": 47244,
+            "smaps_rss_kib": 47244,
+            "pss_kib": 45034
+          },
+          "memory_samples": 76,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 967.687968,
+          "ready_ms": 783.101519,
+          "result_ms": 786.189773,
+          "done_ms": 786.24178,
+          "guest_work_ns": 600699,
+          "cpu_user_ms": 316.34399999999994,
+          "cpu_system_ms": 47.303,
+          "cpu_total_ms": 363.64699999999993,
+          "wait4_maxrss_kib": 46924
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-2/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47192,
+            "rss_kib": 47192,
+            "smaps_rss_kib": 47192,
+            "pss_kib": 44982
+          },
+          "memory_samples": 79,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 973.773997,
+          "ready_ms": 832.384703,
+          "result_ms": 833.973502,
+          "done_ms": 833.973502,
+          "guest_work_ns": 270791,
+          "cpu_user_ms": 328.154,
+          "cpu_system_ms": 44.29,
+          "cpu_total_ms": 372.444,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-3/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47524,
+            "rss_kib": 47524,
+            "smaps_rss_kib": 47524,
+            "pss_kib": 45271
+          },
+          "memory_samples": 69,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 867.517376,
+          "ready_ms": 524.259164,
+          "result_ms": 526.789657,
+          "done_ms": 528.359497,
+          "guest_work_ns": 568242,
+          "cpu_user_ms": 322.796,
+          "cpu_system_ms": 39.728,
+          "cpu_total_ms": 362.52399999999994,
+          "wait4_maxrss_kib": 47244
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-4/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47396,
+            "rss_kib": 47396,
+            "smaps_rss_kib": 47396,
+            "pss_kib": 45650
+          },
+          "memory_samples": 86,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1054.625497,
+          "ready_ms": 675.90269,
+          "result_ms": 675.90269,
+          "done_ms": 675.90269,
+          "guest_work_ns": 579789,
+          "cpu_user_ms": 314.291,
+          "cpu_system_ms": 46.809,
+          "cpu_total_ms": 361.09999999999997,
+          "wait4_maxrss_kib": 47248
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-5/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47348,
+            "rss_kib": 47348,
+            "smaps_rss_kib": 47348,
+            "pss_kib": 45413
+          },
+          "memory_samples": 83,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1039.523996,
+          "ready_ms": 810.634519,
+          "result_ms": 813.688141,
+          "done_ms": 813.688141,
+          "guest_work_ns": 572848,
+          "cpu_user_ms": 315.239,
+          "cpu_system_ms": 44.21,
+          "cpu_total_ms": 359.449,
+          "wait4_maxrss_kib": 47116
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-6/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47240,
+            "rss_kib": 47240,
+            "smaps_rss_kib": 47240,
+            "pss_kib": 47228
+          },
+          "memory_samples": 93,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1131.305477,
+          "ready_ms": 819.457688,
+          "result_ms": 821.611403,
+          "done_ms": 822.858337,
+          "guest_work_ns": 626308,
+          "cpu_user_ms": 322.158,
+          "cpu_system_ms": 52.02499999999999,
+          "cpu_total_ms": 374.183,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-0-firecracker-7/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47308,
+            "rss_kib": 47308,
+            "smaps_rss_kib": 47308,
+            "pss_kib": 45245
+          },
+          "memory_samples": 78,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 989.192085,
+          "ready_ms": 728.418782,
+          "result_ms": 734.598985,
+          "done_ms": 735.0852,
+          "guest_work_ns": 553780,
+          "cpu_user_ms": 311.82,
+          "cpu_system_ms": 56.52799999999999,
+          "cpu_total_ms": 368.348,
+          "wait4_maxrss_kib": 46988
+        }
+      ]
+    },
+    {
+      "target": "firecracker",
+      "concurrency": 8,
+      "batch": 1,
+      "wall_ms": 1200.14982,
+      "summary": {
+        "passed": 8,
+        "total": 8,
+        "failed": 0,
+        "ready_ms": {
+          "n": 8,
+          "median": 726.75842,
+          "p95_nearest_rank": 861.078887,
+          "min": 560.097187,
+          "max": 861.078887
+        },
+        "result_ms": {
+          "n": 8,
+          "median": 727.881985,
+          "p95_nearest_rank": 861.684708,
+          "min": 562.542923,
+          "max": 861.684708
+        },
+        "full_lifecycle_ms": {
+          "n": 8,
+          "median": 1020.8379944999999,
+          "p95_nearest_rank": 1194.57726,
+          "min": 795.25776,
+          "max": 1194.57726
+        },
+        "guest_work_ns": {
+          "n": 8,
+          "median": 591846.5,
+          "p95_nearest_rank": 610704,
+          "min": 295407,
+          "max": 610704
+        },
+        "cpu_user_ms": {
+          "n": 8,
+          "median": 311.9935,
+          "p95_nearest_rank": 323.549,
+          "min": 297.097,
+          "max": 323.549
+        },
+        "cpu_system_ms": {
+          "n": 8,
+          "median": 50.76,
+          "p95_nearest_rank": 57.13799999999999,
+          "min": 38.353,
+          "max": 57.13799999999999
+        },
+        "cpu_total_ms": {
+          "n": 8,
+          "median": 361.5319999999999,
+          "p95_nearest_rank": 370.44500000000005,
+          "min": 341.90500000000003,
+          "max": 370.44500000000005
+        },
+        "wait4_maxrss_kib": {
+          "n": 8,
+          "median": 46994.0,
+          "p95_nearest_rank": 47256,
+          "min": 46860,
+          "max": 47256
+        },
+        "peak_sampled_rss_kib": {
+          "n": 8,
+          "median": 47224.0,
+          "max": 47532
+        },
+        "peak_sampled_smaps_rss_kib": {
+          "n": 8,
+          "median": 47224.0,
+          "max": 47532
+        },
+        "peak_sampled_pss_kib": {
+          "n": 8,
+          "median": 45162.0,
+          "max": 47228
+        },
+        "peak_sampled_hwm_kib": {
+          "n": 8,
+          "median": 47224.0,
+          "max": 47532
+        }
+      },
+      "samples": [
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-0/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47176,
+            "rss_kib": 47176,
+            "smaps_rss_kib": 47176,
+            "pss_kib": 45113
+          },
+          "memory_samples": 83,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1025.853357,
+          "ready_ms": 725.027013,
+          "result_ms": 725.027013,
+          "done_ms": 725.369678,
+          "guest_work_ns": 579448,
+          "cpu_user_ms": 308.14799999999997,
+          "cpu_system_ms": 52.01199999999999,
+          "cpu_total_ms": 360.15999999999997,
+          "wait4_maxrss_kib": 46860
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-1/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47176,
+            "rss_kib": 47176,
+            "smaps_rss_kib": 47176,
+            "pss_kib": 44925
+          },
+          "memory_samples": 65,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 795.25776,
+          "ready_ms": 560.097187,
+          "result_ms": 562.542923,
+          "done_ms": 562.542923,
+          "guest_work_ns": 598667,
+          "cpu_user_ms": 315.46599999999995,
+          "cpu_system_ms": 50.787,
+          "cpu_total_ms": 366.25299999999993,
+          "wait4_maxrss_kib": 47000
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-2/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47176,
+            "rss_kib": 47176,
+            "smaps_rss_kib": 47176,
+            "pss_kib": 44966
+          },
+          "memory_samples": 68,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 840.119845,
+          "ready_ms": 630.042954,
+          "result_ms": 632.013914,
+          "done_ms": 632.497313,
+          "guest_work_ns": 590064,
+          "cpu_user_ms": 313.307,
+          "cpu_system_ms": 57.13799999999999,
+          "cpu_total_ms": 370.44500000000005,
+          "wait4_maxrss_kib": 47000
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-3/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47344,
+            "rss_kib": 47344,
+            "smaps_rss_kib": 47344,
+            "pss_kib": 45622
+          },
+          "memory_samples": 97,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1168.122794,
+          "ready_ms": 790.776448,
+          "result_ms": 793.47521,
+          "done_ms": 793.47521,
+          "guest_work_ns": 555733,
+          "cpu_user_ms": 297.097,
+          "cpu_system_ms": 44.808,
+          "cpu_total_ms": 341.90500000000003,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-4/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47532,
+            "rss_kib": 47532,
+            "smaps_rss_kib": 47532,
+            "pss_kib": 46218
+          },
+          "memory_samples": 101,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1187.586554,
+          "ready_ms": 854.01067,
+          "result_ms": 854.01067,
+          "done_ms": 854.19894,
+          "guest_work_ns": 610704,
+          "cpu_user_ms": 323.549,
+          "cpu_system_ms": 38.353,
+          "cpu_total_ms": 361.90199999999993,
+          "wait4_maxrss_kib": 47256
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-5/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47184,
+            "rss_kib": 47184,
+            "smaps_rss_kib": 47184,
+            "pss_kib": 45121
+          },
+          "memory_samples": 82,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1015.822632,
+          "ready_ms": 728.489827,
+          "result_ms": 730.736957,
+          "done_ms": 731.124984,
+          "guest_work_ns": 593629,
+          "cpu_user_ms": 310.768,
+          "cpu_system_ms": 50.39399999999999,
+          "cpu_total_ms": 361.162,
+          "wait4_maxrss_kib": 46860
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-6/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47264,
+            "rss_kib": 47264,
+            "smaps_rss_kib": 47264,
+            "pss_kib": 47228
+          },
+          "memory_samples": 102,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 1194.57726,
+          "ready_ms": 861.078887,
+          "result_ms": 861.684708,
+          "done_ms": 862.052424,
+          "guest_work_ns": 295407,
+          "cpu_user_ms": 309.375,
+          "cpu_system_ms": 50.733,
+          "cpu_total_ms": 360.108,
+          "wait4_maxrss_kib": 46988
+        },
+        {
+          "target": "firecracker",
+          "profile": "optimized",
+          "command": [
+            "/home/runner/work/expensive-bench/expensive-bench/assets/firecracker",
+            "--no-api",
+            "--config-file",
+            "/home/runner/work/expensive-bench/expensive-bench/evidence/results/density-8-1-firecracker-7/firecracker.json"
+          ],
+          "marker_order": [
+            "ready",
+            "result",
+            "done"
+          ],
+          "peak_sampled_memory_kib": {
+            "hwm_kib": 47356,
+            "rss_kib": 47356,
+            "smaps_rss_kib": 47352,
+            "pss_kib": 45203
+          },
+          "memory_samples": 72,
+          "status": "PASS",
+          "exit_code": 0,
+          "full_lifecycle_ms": 915.458886,
+          "ready_ms": 597.248635,
+          "result_ms": 597.248635,
+          "done_ms": 597.248635,
+          "guest_work_ns": 604495,
+          "cpu_user_ms": 313.219,
+          "cpu_system_ms": 51.099,
+          "cpu_total_ms": 364.318,
+          "wait4_maxrss_kib": 47256
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "baseline/firecracker": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 252.099563,
+        "p95_nearest_rank": 274.798616,
+        "min": 250.846655,
+        "max": 274.798616
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 253.189594,
+        "p95_nearest_rank": 275.889538,
+        "min": 251.922706,
+        "max": 275.889538
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 691.726839,
+        "p95_nearest_rank": 712.47913,
+        "min": 689.083383,
+        "max": 712.47913
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 285763,
+        "p95_nearest_rank": 296559,
+        "min": 270771,
+        "max": 296559
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 219.791,
+        "p95_nearest_rank": 241.91,
+        "min": 217.587,
+        "max": 241.91
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 39.501000000000005,
+        "p95_nearest_rank": 40.29299999999999,
+        "min": 33.124,
+        "max": 40.29299999999999
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 259.292,
+        "p95_nearest_rank": 275.034,
+        "min": 257.88,
+        "max": 275.034
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 47252,
+        "p95_nearest_rank": 47372,
+        "min": 47244,
+        "max": 47372
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 47536,
+        "max": 47736
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 47536,
+        "max": 47736
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 47524,
+        "max": 47724
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 47536,
+        "max": 47736
+      }
+    },
+    "baseline/native": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 0.487627,
+        "p95_nearest_rank": 0.513028,
+        "min": 0.475953,
+        "max": 0.513028
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 0.777279,
+        "p95_nearest_rank": 0.793623,
+        "min": 0.765659,
+        "max": 0.793623
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 0.847436,
+        "p95_nearest_rank": 0.856726,
+        "min": 0.839931,
+        "max": 0.856726
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270781,
+        "p95_nearest_rank": 293544,
+        "min": 270771,
+        "max": 293544
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 0.719,
+        "p95_nearest_rank": 0.73,
+        "min": 0.0,
+        "max": 0.73
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 0.0,
+        "p95_nearest_rank": 0.748,
+        "min": 0.0,
+        "max": 0.748
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 0.73,
+        "p95_nearest_rank": 0.748,
+        "min": 0.719,
+        "max": 0.748
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 20164,
+        "p95_nearest_rank": 20164,
+        "min": 20164,
+        "max": 20164
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 248
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 560,
+        "max": 564
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 560,
+        "max": 564
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 248
+      }
+    },
+    "pci_off/firecracker": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 246.883088,
+        "p95_nearest_rank": 250.799727,
+        "min": 244.866398,
+        "max": 250.799727
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 247.898638,
+        "p95_nearest_rank": 251.859223,
+        "min": 245.920736,
+        "max": 251.859223
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 684.266714,
+        "p95_nearest_rank": 685.098933,
+        "min": 679.638388,
+        "max": 685.098933
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270781,
+        "p95_nearest_rank": 286224,
+        "min": 270761,
+        "max": 286224
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 221.12199999999999,
+        "p95_nearest_rank": 221.47499999999997,
+        "min": 215.541,
+        "max": 221.47499999999997
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 36.515,
+        "p95_nearest_rank": 38.273,
+        "min": 33.919,
+        "max": 38.273
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 255.39399999999995,
+        "p95_nearest_rank": 257.637,
+        "min": 253.814,
+        "max": 257.637
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 47244,
+        "p95_nearest_rank": 47372,
+        "min": 46988,
+        "max": 47372
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 47612,
+        "max": 47624
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 47612,
+        "max": 47624
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 47600,
+        "max": 47612
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 47612,
+        "max": 47624
+      }
+    },
+    "pci_off/native": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 0.483996,
+        "p95_nearest_rank": 0.488943,
+        "min": 0.478327,
+        "max": 0.488943
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 0.767264,
+        "p95_nearest_rank": 0.769587,
+        "min": 0.761946,
+        "max": 0.769587
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 0.83212,
+        "p95_nearest_rank": 0.843267,
+        "min": 0.830117,
+        "max": 0.843267
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270770,
+        "p95_nearest_rank": 282657,
+        "min": 270760,
+        "max": 282657
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 0.0,
+        "p95_nearest_rank": 0.721,
+        "min": 0.0,
+        "max": 0.721
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 0.726,
+        "p95_nearest_rank": 0.731,
+        "min": 0.0,
+        "max": 0.731
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 0.726,
+        "p95_nearest_rank": 0.731,
+        "min": 0.721,
+        "max": 0.731
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 20164,
+        "p95_nearest_rank": 20164,
+        "min": 20164,
+        "max": 20164
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 244
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 496,
+        "max": 628
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 496,
+        "max": 628
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 244
+      }
+    },
+    "nomodules/firecracker": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 248.538635,
+        "p95_nearest_rank": 250.801605,
+        "min": 246.341413,
+        "max": 250.801605
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 249.590815,
+        "p95_nearest_rank": 251.859017,
+        "min": 247.94973,
+        "max": 251.859017
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 683.976795,
+        "p95_nearest_rank": 687.337687,
+        "min": 681.172706,
+        "max": 687.337687
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270771,
+        "p95_nearest_rank": 270781,
+        "min": 270761,
+        "max": 270781
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 218.26199999999997,
+        "p95_nearest_rank": 222.338,
+        "min": 217.92999999999998,
+        "max": 222.338
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 37.044000000000004,
+        "p95_nearest_rank": 38.516999999999996,
+        "min": 35.371,
+        "max": 38.516999999999996
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 256.447,
+        "p95_nearest_rank": 257.70899999999995,
+        "min": 255.30599999999998,
+        "max": 257.70899999999995
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 47116,
+        "p95_nearest_rank": 47372,
+        "min": 46988,
+        "max": 47372
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 47368,
+        "max": 47680
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 47368,
+        "max": 47680
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 47356,
+        "max": 47668
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 47368,
+        "max": 47680
+      }
+    },
+    "nomodules/native": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 0.484997,
+        "p95_nearest_rank": 0.487932,
+        "min": 0.482142,
+        "max": 0.487932
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 0.767485,
+        "p95_nearest_rank": 0.78455,
+        "min": 0.760916,
+        "max": 0.78455
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 0.847864,
+        "p95_nearest_rank": 0.848323,
+        "min": 0.828986,
+        "max": 0.848323
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270782,
+        "p95_nearest_rank": 293083,
+        "min": 270770,
+        "max": 293083
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 0.723,
+        "p95_nearest_rank": 0.7369999999999999,
+        "min": 0.0,
+        "max": 0.7369999999999999
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 0.0,
+        "p95_nearest_rank": 0.7419999999999999,
+        "min": 0.0,
+        "max": 0.7419999999999999
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 0.7369999999999999,
+        "p95_nearest_rank": 0.7419999999999999,
+        "min": 0.723,
+        "max": 0.7419999999999999
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 20164,
+        "p95_nearest_rank": 20164,
+        "min": 20164,
+        "max": 20164
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 244
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 628,
+        "max": 628
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 628,
+        "max": 628
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 244
+      }
+    },
+    "trust_cpu/firecracker": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 251.066033,
+        "p95_nearest_rank": 255.293338,
+        "min": 248.94005,
+        "max": 255.293338
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 252.129392,
+        "p95_nearest_rank": 256.805173,
+        "min": 249.999072,
+        "max": 256.805173
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 683.887484,
+        "p95_nearest_rank": 685.952352,
+        "min": 682.044946,
+        "max": 685.952352
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 286624,
+        "p95_nearest_rank": 295407,
+        "min": 286083,
+        "max": 295407
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 223.637,
+        "p95_nearest_rank": 225.183,
+        "min": 217.53399999999996,
+        "max": 225.183
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 37.26199999999999,
+        "p95_nearest_rank": 39.465,
+        "min": 35.184,
+        "max": 39.465
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 260.367,
+        "p95_nearest_rank": 263.102,
+        "min": 254.79599999999996,
+        "max": 263.102
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 47116,
+        "p95_nearest_rank": 47248,
+        "min": 46860,
+        "max": 47248
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 47364,
+        "max": 47564
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 47364,
+        "max": 47564
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 47352,
+        "max": 47552
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 47364,
+        "max": 47564
+      }
+    },
+    "trust_cpu/native": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 0.50563,
+        "p95_nearest_rank": 0.51837,
+        "min": 0.332083,
+        "max": 0.51837
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 0.784054,
+        "p95_nearest_rank": 0.796353,
+        "min": 0.632138,
+        "max": 0.796353
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 0.849041,
+        "p95_nearest_rank": 0.859707,
+        "min": 0.690755,
+        "max": 0.859707
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270772,
+        "p95_nearest_rank": 294457,
+        "min": 270762,
+        "max": 294457
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 0.6219999999999999,
+        "p95_nearest_rank": 0.731,
+        "min": 0.0,
+        "max": 0.731
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 0.0,
+        "p95_nearest_rank": 0.75,
+        "min": 0.0,
+        "max": 0.75
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 0.731,
+        "p95_nearest_rank": 0.75,
+        "min": 0.6219999999999999,
+        "max": 0.75
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 20164,
+        "p95_nearest_rank": 20164,
+        "min": 20164,
+        "max": 20164
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 248,
+        "max": 248
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 564,
+        "max": 632
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 564,
+        "max": 632
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 248,
+        "max": 248
+      }
+    },
+    "optimized/firecracker": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 250.820437,
+        "p95_nearest_rank": 251.294527,
+        "min": 248.548824,
+        "max": 251.294527
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 252.286434,
+        "p95_nearest_rank": 252.458125,
+        "min": 249.649699,
+        "max": 252.458125
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 682.837309,
+        "p95_nearest_rank": 689.813824,
+        "min": 681.582711,
+        "max": 689.813824
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 295788,
+        "p95_nearest_rank": 296749,
+        "min": 272614,
+        "max": 296749
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 220.48,
+        "p95_nearest_rank": 226.108,
+        "min": 213.774,
+        "max": 226.108
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 35.236,
+        "p95_nearest_rank": 42.351,
+        "min": 32.157,
+        "max": 42.351
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 256.125,
+        "p95_nearest_rank": 258.26500000000004,
+        "min": 255.716,
+        "max": 258.26500000000004
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 47252,
+        "p95_nearest_rank": 47628,
+        "min": 47116,
+        "max": 47628
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 47372,
+        "max": 48004
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 47372,
+        "max": 48004
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 47360,
+        "max": 47992
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 47372,
+        "max": 48004
+      }
+    },
+    "optimized/native": {
+      "passed": 3,
+      "total": 3,
+      "failed": 0,
+      "ready_ms": {
+        "n": 3,
+        "median": 0.499542,
+        "p95_nearest_rank": 0.51863,
+        "min": 0.498811,
+        "max": 0.51863
+      },
+      "result_ms": {
+        "n": 3,
+        "median": 0.777585,
+        "p95_nearest_rank": 0.810734,
+        "min": 0.777535,
+        "max": 0.810734
+      },
+      "full_lifecycle_ms": {
+        "n": 3,
+        "median": 0.858656,
+        "p95_nearest_rank": 0.876371,
+        "min": 0.842141,
+        "max": 0.876371
+      },
+      "guest_work_ns": {
+        "n": 3,
+        "median": 270772,
+        "p95_nearest_rank": 283090,
+        "min": 270762,
+        "max": 283090
+      },
+      "cpu_user_ms": {
+        "n": 3,
+        "median": 0.7279999999999999,
+        "p95_nearest_rank": 0.753,
+        "min": 0.0,
+        "max": 0.753
+      },
+      "cpu_system_ms": {
+        "n": 3,
+        "median": 0.0,
+        "p95_nearest_rank": 0.743,
+        "min": 0.0,
+        "max": 0.743
+      },
+      "cpu_total_ms": {
+        "n": 3,
+        "median": 0.743,
+        "p95_nearest_rank": 0.753,
+        "min": 0.7279999999999999,
+        "max": 0.753
+      },
+      "wait4_maxrss_kib": {
+        "n": 3,
+        "median": 20164,
+        "p95_nearest_rank": 20164,
+        "min": 20164,
+        "max": 20164
+      },
+      "peak_sampled_rss_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 248
+      },
+      "peak_sampled_smaps_rss_kib": {
+        "n": 3,
+        "median": 492,
+        "max": 564
+      },
+      "peak_sampled_pss_kib": {
+        "n": 3,
+        "median": 492,
+        "max": 564
+      },
+      "peak_sampled_hwm_kib": {
+        "n": 3,
+        "median": 244,
+        "max": 248
+      }
+    }
+  },
+  "qualification": {
+    "passed": 70,
+    "total": 70,
+    "failed": 0
+  }
+}

@@ -6,6 +6,7 @@ A standalone, public benchmark project for Linux hardware virtualization and com
 
 - [KVM capability gate](https://github.com/piperland/expensive-bench/actions/runs/50399675402): real x86-64 guest execution, I/O, halt, guest memory write and dirty-page logging passed on a standard Ubuntu x64 hosted runner.
 - [Discovery baseline](https://github.com/piperland/expensive-bench/actions/runs/50400473471): Firecracker v1.18.0 and native control; 70/70 successful executions, including five boot profiles and two batches each at concurrency 1, 2, 4 and 8. The [raw numerical record](evidence/discovery-50400473471/results.json) and input provenance are preserved in this repository.
+- [Pinned reproduction](https://github.com/piperland/expensive-bench/actions/runs/50401439628): 70/70 executions and six observer regression tests passed with checksum-pinned inputs and process CPU accounting. The [numerical record](evidence/pinned-50401439628/results.json) is preserved. Pair future comparisons on one runner.
 - An Expensive binary or test suite has **not** been measured by this project yet. Its public release artifacts are required before those gates can run.
 
 ## Host qualification
