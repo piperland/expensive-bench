@@ -7,6 +7,9 @@ import os
 import pathlib
 import re
 import resource
+import selectors
+import shutil
+import time
 import signal
 import subprocess
 import tarfile
@@ -26,21 +29,26 @@ def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
-def unpack(archive, dest):
+def unpack(archive, dest, external_kernel=None):
+    required = set(LIMITS) - ({"vmlinux"} if external_kernel else set())
     seen = set()
     dest.mkdir(parents=True, exist_ok=False)
     with tarfile.open(archive, "r|gz") as tar:
         for entry in tar:
             name = entry.name
-            if (name not in LIMITS or name in seen or not entry.isfile() or
+            if (name not in required or name in seen or not entry.isfile() or
                 entry.size <= 0 or entry.size > LIMITS[name]):
                 raise ValueError(f"unexpected or oversized archive entry {name!r}")
             with tar.extractfile(entry) as src, (dest / name).open("xb") as out:
                 while chunk := src.read(1024 * 1024):
                     out.write(chunk)
             seen.add(name)
-    if seen != set(LIMITS):
-        raise ValueError(f"missing entries: {set(LIMITS)-seen}")
+    if seen != required:
+        raise ValueError(f"missing entries: {required-seen}")
+    if external_kernel:
+        if not external_kernel.is_file() or not 0 < external_kernel.stat().st_size <= LIMITS["vmlinux"]:
+            raise ValueError("invalid upstream kernel")
+        shutil.copyfile(external_kernel, dest / "vmlinux")
     manifest = json.loads((dest / "manifest.json").read_text())
     if not re.fullmatch(r"[0-9a-f]{40}", manifest.get("engine_commit", "")):
         raise ValueError("manifest lacks an exact engine commit")
@@ -55,42 +63,76 @@ def unpack(archive, dest):
     return manifest
 
 def cap_output():
-    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 def run_suite(executable, count, env, log):
+    # Bound captured console data, not guest snapshot/disk writes.
+    deadline = time.monotonic() + 200
+    max_log = 16 * 1024 * 1024
+    timed_out = False
+    overflow = False
     with log.open("wb") as out:
         p = subprocess.Popen([str(executable), "--ignored", "--test-threads=1", "--nocapture"],
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env=env, start_new_session=True, preexec_fn=cap_output)
-        timed_out = False
+        captured = 0
         try:
-            p.wait(timeout=200)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.wait(timeout=5)
+            os.set_blocking(p.stdout.fileno(), False)
+            with selectors.DefaultSelector() as selector:
+                selector.register(p.stdout, selectors.EVENT_READ)
+                eof = False
+                while not eof:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    for _, _ in selector.select(min(remaining, 0.1)):
+                        try:
+                            chunk = os.read(p.stdout.fileno(), 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            eof = True
+                            break
+                        if captured + len(chunk) > max_log:
+                            overflow = True
+                            eof = True
+                            break
+                        out.write(chunk)
+                        captured += len(chunk)
+            if not timed_out and not overflow:
+                try:
+                    p.wait(timeout=max(0.01, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+        finally:
+            if p.returncode is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait(timeout=5)
+            p.stdout.close()
     text = log.read_text(errors="replace")
     matches = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
-    passed = p.returncode == 0 and not timed_out and matches == [(str(count), "0", "0")]
+    passed = p.returncode == 0 and not timed_out and not overflow and matches == [(str(count), "0", "0")]
     return {"status": "PASS" if passed else "FAIL", "expected": count,
-            "exit_code": p.returncode, "timed_out": timed_out, "result_lines": matches}
+            "exit_code": p.returncode, "timed_out": timed_out, "log_overflow": overflow,
+            "result_lines": matches}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", required=True, type=pathlib.Path)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--out", required=True, type=pathlib.Path)
+    parser.add_argument("--kernel", type=pathlib.Path, help="External upstream kernel for a kernel-free archive")
     a = parser.parse_args()
     if not re.fullmatch(r"[0-9a-fA-F]{64}", a.sha256) or digest(a.archive) != a.sha256.lower():
         parser.error("archive SHA-256 mismatch")
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=False)
     assets = a.out.parent / "qualification-inputs"
-    manifest = unpack(a.archive, assets)
+    manifest = unpack(a.archive, assets, a.kernel)
     env = dict(os.environ)
     env.update(EXPENSIVE_TEST_KERNEL=str(assets / "vmlinux"),
                EXPENSIVE_TEST_INITRAMFS=str(assets / "guest-initramfs.cpio.gz"),

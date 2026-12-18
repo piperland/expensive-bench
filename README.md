@@ -39,7 +39,7 @@ The Actions workflow accepts a public release tag in this repository and the che
 
 ## Hardware correctness suite
 
-The manual [qualification workflow](.github/workflows/qualification.yml) accepts an explicitly released, SHA-256-pinned asset named `expensive-kvm-qualification-x86_64.tar.gz` from this repository. See [binary handoff](docs/BINARY_HANDOFF.md). It runs 12 KVM integration, 5 adversarial and 6 vertical-slice ignored tests and fails closed unless the expected denominators pass. It does not require private Rust source to be fetched into the public runner.
+The manual [qualification workflow](.github/workflows/qualification.yml) accepts an explicitly released, SHA-256-pinned asset named `expensive-kvm-qualification-x86_64-no-kernel.tar.gz` (upstream kernel fetched and checksum-verified separately) from this repository. See [binary handoff](docs/BINARY_HANDOFF.md). It runs 12 KVM integration, 5 adversarial and 6 vertical-slice ignored tests and fails closed unless the expected denominators pass. It does not require private Rust source to be fetched into the public runner.
 
 ## Measurement limitations
 

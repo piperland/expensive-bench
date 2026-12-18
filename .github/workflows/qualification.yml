@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       archive_sha256:
-        description: 'SHA-256 of expensive-kvm-qualification-x86_64.tar.gz'
+        description: 'SHA-256 of expensive-kvm-qualification-x86_64-no-kernel.tar.gz'
         required: true
         type: string
 
@@ -50,14 +50,22 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
           [[ "$ARCHIVE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
           curl --proto '=https' --fail --location --max-time 120 --max-filesize 536870912 \
-            "https://github.com/piperland/expensive-bench/releases/download/$RELEASE_TAG/expensive-kvm-qualification-x86_64.tar.gz" \
+            "https://github.com/piperland/expensive-bench/releases/download/$RELEASE_TAG/expensive-kvm-qualification-x86_64-no-kernel.tar.gz" \
             --output qualification.tar.gz
           printf '%s  %s\n' "${ARCHIVE_SHA256,,}" qualification.tar.gz | sha256sum -c
+      - name: Fetch exact upstream Linux kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
+            https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 \
+            --output qualification-vmlinux
+          printf '%s  %s\n' e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2 qualification-vmlinux | sha256sum -c
       - name: Execute exact KVM test denominators
         shell: bash
         run: |
           set -euo pipefail
-          python3 bench/qualify.py --archive qualification.tar.gz --sha256 "$ARCHIVE_SHA256" --out evidence/test-results
+          python3 bench/qualify.py --archive qualification.tar.gz --sha256 "$ARCHIVE_SHA256" --kernel qualification-vmlinux --out evidence/test-results
       - name: Preserve qualification logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
