@@ -1,0 +1,57 @@
+name: KVM capability gate
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'probe/**'
+      - '.github/workflows/kvm-probe.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvm-capability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kvm-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out standalone probe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Record runner provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Commit: %s\n' "$GITHUB_SHA"
+          uname -a
+          lscpu
+          cat /etc/os-release
+          ls -l /dev/kvm
+          test -c /dev/kvm
+      - name: Grant runner user KVM access
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Build standalone probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc --version
+          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o kvm-probe
+          sha256sum probe/kvm_probe.c kvm-probe
+      - name: Execute real KVM guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 15s ./kvm-probe
