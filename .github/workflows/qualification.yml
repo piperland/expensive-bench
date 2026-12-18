@@ -1,0 +1,71 @@
+name: Hardware correctness
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Approved public qualification release tag'
+        required: true
+        type: string
+      archive_sha256:
+        description: 'SHA-256 of expensive-kvm-qualification-x86_64.tar.gz'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hardware-correctness
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; } | tee evidence/host.txt
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/kvm-probe
+          timeout 15s /tmp/kvm-probe | tee evidence/kvm.json
+      - name: Fetch explicitly public qualification archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
+          [[ "$ARCHIVE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 536870912 \
+            "https://github.com/piperland/expensive-bench/releases/download/$RELEASE_TAG/expensive-kvm-qualification-x86_64.tar.gz" \
+            --output qualification.tar.gz
+          printf '%s  %s\n' "${ARCHIVE_SHA256,,}" qualification.tar.gz | sha256sum -c
+      - name: Execute exact KVM test denominators
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 bench/qualify.py --archive qualification.tar.gz --sha256 "$ARCHIVE_SHA256" --out evidence/test-results
+      - name: Preserve qualification logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: qualification-${{ github.run_id }}
+          path: |
+            evidence/host.txt
+            evidence/kvm.json
+            evidence/test-results/
+          if-no-files-found: error
+          retention-days: 14

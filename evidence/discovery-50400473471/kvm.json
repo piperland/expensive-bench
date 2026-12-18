@@ -1,0 +1,1 @@
+{"status":"PASS","kvm_api":12,"guest_io":1,"guest_halt":1,"guest_memory_write":42,"dirty_page_1":true}

@@ -64,10 +64,22 @@ jobs:
           fi
           cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/kvm-probe
           timeout 15s /tmp/kvm-probe | tee evidence/kvm.json
+      - name: Test benchmark observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s bench -p 'test_observer.py' -v
       - name: Prepare public artifacts and deterministic guest
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -z "$KERNEL_KEY" && -z "$KERNEL_SHA256" ]]; then
+            KERNEL_KEY=firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188
+            KERNEL_SHA256=008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4
+          fi
+          if [[ -z "$FIRECRACKER_ARCHIVE_SHA256" ]]; then
+            FIRECRACKER_ARCHIVE_SHA256=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+          fi
           args=(--out assets --version v1.18.0)
           if [[ -n "$KERNEL_KEY" || -n "$KERNEL_SHA256" ]]; then
             args+=(--kernel-key "$KERNEL_KEY" --kernel-sha "$KERNEL_SHA256")

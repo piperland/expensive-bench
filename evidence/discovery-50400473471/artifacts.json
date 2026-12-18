@@ -1,0 +1,10 @@
+{
+  "firecracker_version": "Firecracker v1.18.0\n\n2026-12-18T22:20:12.675516548 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0",
+  "firecracker_archive_url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz",
+  "firecracker_archive_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+  "firecracker_sha256": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
+  "kernel_key": "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188",
+  "kernel_url": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188",
+  "kernel_sha256": "008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4",
+  "discovery_run": true
+}

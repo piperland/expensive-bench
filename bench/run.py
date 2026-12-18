@@ -62,12 +62,23 @@ def command(target, args, profile, folder):
     }, indent=2))
     return [str(args.firecracker), "--no-api", "--config-file", str(config)]
 
+def reap_until(p, deadline):
+    while True:
+        pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+        if pid:
+            p.returncode = os.waitstatus_to_exitcode(status)
+            return usage
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.001)
+
 def run_one(target, args, profile, folder):
     folder.mkdir(parents=True, exist_ok=False)
     cmd = command(target, args, profile, folder)
     observation = {"target": target, "profile": profile, "command": cmd,
                    "marker_order": [], "peak_sampled_memory_kib": {}, "memory_samples": 0,
                    "status": "FAIL"}
+    usage = None
     captured = bytearray()
     pending = bytearray()
     stamps = {}
@@ -132,18 +143,19 @@ def run_one(target, args, profile, folder):
                         if kind:
                             observation["marker_order"].append(kind)
                             stamps.setdefault(kind, (when - start) / 1e6)
-        try:
-            p.wait(timeout=max(0.01, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            observation["error"] = "process did not exit before deadline"
+        if "error" not in observation or eof:
+            usage = reap_until(p, deadline)
+        if usage is None:
+            observation.setdefault("error", "process did not exit before deadline")
     finally:
-        if p.poll() is None:
-            # Our own process group only; never signal unrelated jobs.
+        if p.returncode is None:
+            # Signal before reaping; the child PID cannot have been recycled.
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            p.wait(timeout=2)
+            _, status, usage = os.wait4(p.pid, 0)
+            p.returncode = os.waitstatus_to_exitcode(status)
         if p.stdout:
             p.stdout.close()
     finished = time.perf_counter_ns()
@@ -153,6 +165,12 @@ def run_one(target, args, profile, folder):
     observation["result_ms"] = stamps.get("result")
     observation["done_ms"] = stamps.get("done")
     observation["guest_work_ns"] = work_ns
+    if usage is not None:
+        observation["cpu_user_ms"] = usage.ru_utime * 1000
+        observation["cpu_system_ms"] = usage.ru_stime * 1000
+        observation["cpu_total_ms"] = (usage.ru_utime + usage.ru_stime) * 1000
+        # Linux wait4 reports the process high-water RSS in KiB.
+        observation["wait4_maxrss_kib"] = usage.ru_maxrss
     (folder / "console.log").write_bytes(captured)
     if (p.returncode == 0 and "error" not in observation and
         observation["marker_order"] == ["ready", "result", "done"] and
@@ -165,13 +183,14 @@ def run_one(target, args, profile, folder):
 def summarize(samples):
     ok = [x for x in samples if x["status"] == "PASS"]
     summary = {"passed": len(ok), "total": len(samples), "failed": len(samples)-len(ok)}
-    for field in ("ready_ms", "result_ms", "full_lifecycle_ms", "guest_work_ns"):
+    for field in ("ready_ms", "result_ms", "full_lifecycle_ms", "guest_work_ns",
+                  "cpu_user_ms", "cpu_system_ms", "cpu_total_ms", "wait4_maxrss_kib"):
         vals = sorted(x[field] for x in ok if x.get(field) is not None)
         if vals:
             summary[field] = {"n": len(vals), "median": statistics.median(vals),
                               "p95_nearest_rank": vals[math.ceil(len(vals)*0.95)-1],
                               "min": vals[0], "max": vals[-1]}
-    for field in ("rss_kib", "pss_kib", "hwm_kib"):
+    for field in ("rss_kib", "smaps_rss_kib", "pss_kib", "hwm_kib"):
         vals = [x["peak_sampled_memory_kib"][field] for x in ok if field in x["peak_sampled_memory_kib"]]
         if vals:
             summary["peak_sampled_" + field] = {"n": len(vals), "median": statistics.median(vals), "max": max(vals)}
