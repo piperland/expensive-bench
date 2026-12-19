@@ -1,0 +1,107 @@
+name: Extended performance qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Approved public binary handoff tag'
+        required: true
+        type: string
+      engine_commit:
+        description: 'Exact engine commit recorded in both manifests'
+        required: true
+        type: string
+      performance_sha256:
+        description: 'SHA-256 of expensive-perf-qualify-x86_64.tar.gz'
+        required: true
+        type: string
+      archive_sha256:
+        description: 'SHA-256 of expensive-kvm-qualification-x86_64-no-kernel.tar.gz'
+        required: true
+        type: string
+      agent_disk_sha256:
+        description: 'Optional approved separate expensive-coding-agent-disk.ext4 SHA-256; empty = snapshot-only scope'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extended-performance
+  cancel-in-progress: false
+
+jobs:
+  performance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      ENGINE_COMMIT: ${{ inputs.engine_commit }}
+      PERF_SHA: ${{ inputs.performance_sha256 }}
+      QUAL_SHA: ${{ inputs.archive_sha256 }}
+      AGENT_SHA: ${{ inputs.agent_disk_sha256 }}
+      KERNEL_SHA: e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify real KVM and capture host
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; df -h .; } | tee evidence/host.txt
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/kvm-probe
+          timeout 15s /tmp/kvm-probe | tee evidence/kvm.json
+      - name: Test performance validators
+        shell: bash
+        run: python3 -m unittest discover -s perf -p 'test_*.py' -v
+      - name: Fetch and verify approved artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
+          [[ "$ENGINE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$PERF_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$QUAL_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ -z "$AGENT_SHA" || "$AGENT_SHA" =~ ^[a-f0-9]{64}$ ]]
+          mkdir inputs
+          base="https://github.com/piperland/expensive-bench/releases/download/$RELEASE_TAG"
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
+            "$base/expensive-perf-qualify-x86_64.tar.gz" --output inputs/performance.tar.gz
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 536870912 \
+            "$base/expensive-kvm-qualification-x86_64-no-kernel.tar.gz" --output inputs/qualification.tar.gz
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
+            https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155 --output inputs/vmlinux
+          printf '%s  %s\n' "$PERF_SHA" inputs/performance.tar.gz "$QUAL_SHA" inputs/qualification.tar.gz "$KERNEL_SHA" inputs/vmlinux | sha256sum -c
+          if [[ -n "$AGENT_SHA" ]]; then
+            curl --proto '=https' --fail --location --max-time 180 --max-filesize 1073741824 \
+              "$base/expensive-coding-agent-disk.ext4" --output inputs/agent-disk.ext4
+            printf '%s  %s\n' "$AGENT_SHA" inputs/agent-disk.ext4 | sha256sum -c
+          fi
+      - name: Execute approved performance programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--performance inputs/performance.tar.gz --performance-sha "$PERF_SHA"
+                --qualification inputs/qualification.tar.gz --qualification-sha "$QUAL_SHA"
+                --kernel inputs/vmlinux --kernel-sha "$KERNEL_SHA" --engine-commit "$ENGINE_COMMIT"
+                --output evidence/performance)
+          if [[ -n "$AGENT_SHA" ]]; then
+            args+=(--agent-disk inputs/agent-disk.ext4 --agent-disk-sha "$AGENT_SHA")
+          fi
+          python3 perf/run.py "${args[@]}"
+      - name: Preserve bounded raw evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: extended-performance-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
