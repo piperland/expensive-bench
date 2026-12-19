@@ -1,0 +1,182 @@
+{
+  "engine_commit": "94675ff189ba0da13f480cf9a9463ced199d5de9",
+  "performance_sha256": "99506b65985b2a860beeef4f5523a1692ce583cdb49d99736abefd4e305aecc1",
+  "qualification_sha256": "00cb72c61f375d75ef260fa1b18571c323e960c0481c942a011a2c90d14a4934",
+  "kernel_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+  "scope": "snapshot-only",
+  "benchmarks": {
+    "sha256_bench": {
+      "exit_code": 0,
+      "wall_ms": 1866.1601420000125,
+      "status": "PASS",
+      "stdout": "sha256_bench.stdout",
+      "stderr": "sha256_bench.stderr",
+      "observations": [
+        {
+          "bytes": 134217728,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 60.83,
+          "throughput_mib_s": 2104.09,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "5a3575e72eb2283b"
+        },
+        {
+          "bytes": 268435456,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 121.18,
+          "throughput_mib_s": 2112.6,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "d4e0d5a6082e9536"
+        },
+        {
+          "bytes": 536870912,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 243.92,
+          "throughput_mib_s": 2099.01,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "15a1868c12cc5395"
+        },
+        {
+          "bytes": 1073741824,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 510.24,
+          "throughput_mib_s": 2006.88,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "518c513144751984"
+        },
+        {
+          "bytes": 134217728,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 63.51,
+          "throughput_mib_s": 2015.46,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "5a3575e72eb2283b"
+        },
+        {
+          "bytes": 268435456,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 126.47,
+          "throughput_mib_s": 2024.23,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "d4e0d5a6082e9536"
+        },
+        {
+          "bytes": 536870912,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 246.13,
+          "throughput_mib_s": 2080.21,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "15a1868c12cc5395"
+        },
+        {
+          "bytes": 1073741824,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 489.64,
+          "throughput_mib_s": 2091.33,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "518c513144751984"
+        }
+      ]
+    },
+    "memfd_ingest_bench": {
+      "exit_code": 0,
+      "wall_ms": 2038.0914149999398,
+      "status": "PASS",
+      "stdout": "memfd_ingest_bench.stdout",
+      "stderr": "memfd_ingest_bench.stderr",
+      "observations": [
+        {
+          "bytes": 134217728,
+          "p50_ms": 99.58,
+          "throughput_mib_s": 1285.38,
+          "samples_ms": [
+            99.06,
+            99.46,
+            99.58,
+            99.63,
+            100.62
+          ]
+        },
+        {
+          "bytes": 268435456,
+          "p50_ms": 197.74,
+          "throughput_mib_s": 1294.62,
+          "samples_ms": [
+            197.2,
+            197.42,
+            197.74,
+            198.12,
+            199.7
+          ]
+        }
+      ]
+    },
+    "snapshot_bench": {
+      "exit_code": -6,
+      "wall_ms": 1176.261693000015,
+      "status": "FAIL",
+      "stdout": "snapshot_bench.stdout",
+      "stderr": "snapshot_bench.stderr",
+      "error": "nonzero exit"
+    },
+    "coding_agent_eval": {
+      "status": "NOT_RUN",
+      "reason": "separately approved compiler-equipped guest disk unavailable"
+    }
+  },
+  "manifest": {
+    "engine_commit": "94675ff189ba0da13f480cf9a9463ced199d5de9",
+    "cargo_lock_sha256": "c60e56632c0a125da09ded5c68e68b9fe1d50cbc61e3c623fd1a54fb54b568b7",
+    "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "pinned_vmlinux_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+    "files": {
+      "sha256_bench": "c5c115f36722f35c426b28f241e2a1b602ecf4e53858ad0e35b8b2967a3b8a6d",
+      "memfd_ingest_bench": "189d21a969fe8b915068ccc9a718d0cc14746bcf8ee8783217f49ab9e92b85aa",
+      "snapshot_bench": "fa868b27cce7edb639fda657943a8d934d5de2a5cf4c23ba286c6810cb72421f",
+      "coding_agent_eval": "99bb459841fbc7a088f686cd268240736866f6cf31ddd051dfe01428b93bccd6"
+    },
+    "execution_contracts": {
+      "sha256_bench": {
+        "requires_kvm": false,
+        "command": "./sha256_bench",
+        "env": {}
+      },
+      "memfd_ingest_bench": {
+        "requires_kvm": false,
+        "command": "./memfd_ingest_bench",
+        "env": {}
+      },
+      "snapshot_bench": {
+        "requires_kvm": true,
+        "command": "./snapshot_bench",
+        "env": {
+          "EXPENSIVE_TEST_KERNEL": "<path to vmlinux>",
+          "EXPENSIVE_TEST_INITRAMFS": "<path to guest-initramfs.cpio.gz>",
+          "EXPENSIVE_TEST_DISK": "<path to guest-disk.ext4>"
+        }
+      },
+      "coding_agent_eval": {
+        "requires_kvm": true,
+        "command": "./coding_agent_eval",
+        "env": {
+          "EXPENSIVE_TEST_KERNEL": "<path to vmlinux>",
+          "EXPENSIVE_TEST_INITRAMFS": "<path to guest-initramfs.cpio.gz>",
+          "EXPENSIVE_AGENT_DISK": "<path to guest-disk.ext4>"
+        }
+      }
+    }
+  },
+  "qualification_manifest": {
+    "engine_commit": "94675ff189ba0da13f480cf9a9463ced199d5de9",
+    "files": {
+      "kvm_integration": "79f827955248df35fcf97c21389691305ef3802d8fff1e98c621e5261e5cc46a",
+      "adversarial": "13987f269f3f5045d208e7dfc0da05f40d862029d4cf0826bce8182f7b6f8bfe",
+      "vertical_slice": "220d535a979a5580b35c3aec360065a286ed97a60267bfbecfabe6fead97d2c8",
+      "vmlinux": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+      "guest-initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
+      "guest-disk.ext4": "0e5c363f000c72845e79902746bf8c41d1289a7bc4ff413ce4fe8e8e3cff0fc1"
+    }
+  },
+  "agent_disk_sha256": null,
+  "status": "FAIL"
+}
