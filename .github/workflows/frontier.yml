@@ -1,0 +1,93 @@
+name: Performance frontier qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontier-qualification
+  cancel-in-progress: false
+
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify real KVM and host
+        run: |
+          set -euo pipefail
+          mkdir -p frontier-evidence
+          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; } | tee frontier-evidence/host.txt
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier-kvm-probe
+          timeout 15s /tmp/frontier-kvm-probe | tee frontier-evidence/kvm.json
+      - name: Validate frontier harness
+        run: python3 -m unittest discover -s frontier -p 'test_*.py' -v
+      - name: Download exact approved handoffs and baseline
+        run: python3 frontier/handoff.py ab inputs
+      - name: Prepare pinned common comparator and guest
+        run: |
+          set -euo pipefail
+          python3 bench/fetch.py --out assets --version v1.18.0 --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188 --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4 --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd | tee frontier-evidence/artifacts.json
+          python3 guest/build.py --out assets
+          sha256sum assets/init assets/initramfs.cpio | tee frontier-evidence/guest.sha256
+          cc --version | tee frontier-evidence/compiler.txt
+      - name: Paired four-way comparison
+        run: |
+          set -euo pipefail
+          python3 frontier/ab.py --inputs inputs --assets assets --out frontier-evidence/ab | tee frontier-evidence/summary.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: frontier-comparison-${{ github.run_id }}
+          path: frontier-evidence/
+          if-no-files-found: error
+          retention-days: 14
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify real KVM and host
+        run: |
+          set -euo pipefail
+          mkdir -p frontier-evidence
+          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; } | tee frontier-evidence/host.txt
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier-kvm-probe
+          timeout 15s /tmp/frontier-kvm-probe | tee frontier-evidence/kvm.json
+      - name: Validate frontier harness
+        run: python3 -m unittest discover -s frontier -p 'test_*.py' -v
+      - name: Fetch approved qualification binaries
+        run: python3 frontier/handoff.py qualification inputs
+      - name: Build and preflight ephemeral compiler fixture
+        continue-on-error: true
+        run: bash frontier/build-fixture.sh inputs/agent.ext4 frontier-evidence
+      - name: Execute KVM suite and performance programs
+        run: |
+          set -euo pipefail
+          args=(--inputs inputs --out frontier-evidence/qualification)
+          if [[ -f inputs/agent.ext4 ]]; then args+=(--agent-disk inputs/agent.ext4); fi
+          python3 frontier/gate.py "${args[@]}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: frontier-qualification-${{ github.run_id }}
+          path: frontier-evidence/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,18 @@
+{
+  "engine_commit": "d97cf2c62667821664d39831d53a4008fc307f10",
+  "source_tree": "61f0dd9418839d51d9370e595d9d90d4c3bd9800",
+  "lock_sha256": "c60e56632c0a125da09ded5c68e68b9fe1d50cbc61e3c623fd1a54fb54b568b7",
+  "release_tag": "qualification-d97cf2c6",
+  "assets": {
+    "expensive-linux-x86_64": "2ab52e6558122d1378cc72e95324aca3b7262b7c986db20be7f742c2e7e288a1",
+    "expensive-linux-x86_64-musl": "a4ce238197ce47f3d738ce8b004becbed2ba9101a47b0fd83880367be2ec347e",
+    "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": "4a5a63279045d96504882be90d957d60b2deb77814af044491d2da84430097a6",
+    "expensive-perf-qualify-x86_64.tar.gz": "fd4ed148f6b5219ebcc539e9f25e406b09fd15fe84018ac0a1a457ff9541403c"
+  },
+  "baseline_release": "qualification-c0ea09cc",
+  "baseline_sha256": "ab1951f4cce04ca9c7088154b3ac3048beeeb388349e3919ef3aec0d18697b8c",
+  "qualification_kernel_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+  "benchmark_kernel_key": "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188",
+  "benchmark_kernel_sha256": "008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4",
+  "firecracker_archive_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+}
