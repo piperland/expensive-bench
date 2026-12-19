@@ -1,0 +1,355 @@
+{
+  "engine_commit": "c0ea09ccc20822c408d83f4d8c6a6462de5fd776",
+  "performance_sha256": "d7c656d5b7ef4965f4ced44667529e880979daa1ac6005f57cd9d365408e7894",
+  "qualification_sha256": "eee29caf851d8a53335e047ca53b22772cce4f5f9d475a4bb2a6445f44c93ed3",
+  "kernel_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+  "scope": "snapshot-only",
+  "benchmarks": {
+    "sha256_bench": {
+      "exit_code": 0,
+      "wall_ms": 2695.962844,
+      "status": "PASS",
+      "stdout": "sha256_bench.stdout",
+      "stderr": "sha256_bench.stderr",
+      "observations": [
+        {
+          "bytes": 134217728,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 90.63,
+          "throughput_mib_s": 1412.27,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "5a3575e72eb2283b"
+        },
+        {
+          "bytes": 268435456,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 179.48,
+          "throughput_mib_s": 1426.36,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "d4e0d5a6082e9536"
+        },
+        {
+          "bytes": 536870912,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 360.63,
+          "throughput_mib_s": 1419.74,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "15a1868c12cc5395"
+        },
+        {
+          "bytes": 1073741824,
+          "chunk_bytes": 65536,
+          "elapsed_ms": 716.93,
+          "throughput_mib_s": 1428.32,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "518c513144751984"
+        },
+        {
+          "bytes": 134217728,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 89.25,
+          "throughput_mib_s": 1434.15,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "5a3575e72eb2283b"
+        },
+        {
+          "bytes": 268435456,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 180.49,
+          "throughput_mib_s": 1418.38,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "d4e0d5a6082e9536"
+        },
+        {
+          "bytes": 536870912,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 361.43,
+          "throughput_mib_s": 1416.6,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "15a1868c12cc5395"
+        },
+        {
+          "bytes": 1073741824,
+          "chunk_bytes": 1048576,
+          "elapsed_ms": 713.5,
+          "throughput_mib_s": 1435.17,
+          "backend": "x86_64-sha-ni",
+          "digest_prefix": "518c513144751984"
+        }
+      ]
+    },
+    "memfd_ingest_bench": {
+      "exit_code": 0,
+      "wall_ms": 2608.1860460000003,
+      "status": "PASS",
+      "stdout": "memfd_ingest_bench.stdout",
+      "stderr": "memfd_ingest_bench.stderr",
+      "observations": [
+        {
+          "bytes": 134217728,
+          "p50_ms": 137.48,
+          "throughput_mib_s": 931.03,
+          "samples_ms": [
+            136.55,
+            137.18,
+            137.48,
+            138.76,
+            139.86
+          ]
+        },
+        {
+          "bytes": 268435456,
+          "p50_ms": 274.83,
+          "throughput_mib_s": 931.5,
+          "samples_ms": [
+            273.99,
+            274.5,
+            274.83,
+            275.85,
+            279.14
+          ]
+        }
+      ]
+    },
+    "snapshot_bench": {
+      "exit_code": 0,
+      "wall_ms": 8305.27213,
+      "status": "PASS",
+      "stdout": "snapshot_bench.stdout",
+      "stderr": "snapshot_bench.stderr",
+      "observations": {
+        "vcpu_1": {
+          "vcpus": 1,
+          "boot_to_ready_ms": 846.337311,
+          "snapshot_create_ms": 389.216077,
+          "manifest_bytes": 69601,
+          "memory_file_bytes": 134217728,
+          "memory_file_allocated_bytes": 36102144,
+          "clones": [
+            {
+              "clone_index": 0,
+              "restore_ms": 116.566742,
+              "first_cmd_ms": 25.159112,
+              "http_ready_ms": 50.264782000000004,
+              "restore_cpu_user_ms": 94.171,
+              "restore_cpu_sys_ms": 21.058,
+              "rss_before_kib": 3436,
+              "rss_after_kib": 19096,
+              "incremental_rss_kib": 15660,
+              "pss_before_kib": 1532,
+              "pss_after_kib": 17192,
+              "incremental_pss_kib": 15660,
+              "mem_available_before_kib": 15170952,
+              "mem_available_after_kib": 15173440,
+              "http_ok": true,
+              "divergent_write_ok": true
+            },
+            {
+              "clone_index": 1,
+              "restore_ms": 107.431651,
+              "first_cmd_ms": 25.137077,
+              "http_ready_ms": 50.271135,
+              "restore_cpu_user_ms": 92.34,
+              "restore_cpu_sys_ms": 13.207,
+              "rss_before_kib": 19096,
+              "rss_after_kib": 34812,
+              "incremental_rss_kib": 15716,
+              "pss_before_kib": 17192,
+              "pss_after_kib": 18356,
+              "incremental_pss_kib": 1164,
+              "mem_available_before_kib": 15171748,
+              "mem_available_after_kib": 15179080,
+              "http_ok": true,
+              "divergent_write_ok": true
+            },
+            {
+              "clone_index": 2,
+              "restore_ms": 105.518524,
+              "first_cmd_ms": 25.137314,
+              "http_ready_ms": 50.271437,
+              "restore_cpu_user_ms": 88.561,
+              "restore_cpu_sys_ms": 15.116,
+              "rss_before_kib": 34812,
+              "rss_after_kib": 50596,
+              "incremental_rss_kib": 15784,
+              "pss_before_kib": 18356,
+              "pss_after_kib": 19588,
+              "incremental_pss_kib": 1232,
+              "mem_available_before_kib": 15179156,
+              "mem_available_after_kib": 15179064,
+              "http_ok": true,
+              "divergent_write_ok": true
+            },
+            {
+              "clone_index": 3,
+              "restore_ms": 105.471415,
+              "first_cmd_ms": 25.14196,
+              "http_ready_ms": 50.296473,
+              "restore_cpu_user_ms": 83.559,
+              "restore_cpu_sys_ms": 19.975,
+              "rss_before_kib": 50596,
+              "rss_after_kib": 66380,
+              "incremental_rss_kib": 15784,
+              "pss_before_kib": 19588,
+              "pss_after_kib": 20820,
+              "incremental_pss_kib": 1232,
+              "mem_available_before_kib": 15178504,
+              "mem_available_after_kib": 15177296,
+              "http_ok": true,
+              "divergent_write_ok": true
+            }
+          ],
+          "repeated_restore_attempts": 10,
+          "repeated_restore_successes": 10,
+          "fd_before": 4,
+          "fd_after": 4
+        },
+        "vcpu_2": {
+          "vcpus": 2,
+          "boot_to_ready_ms": 797.94358,
+          "snapshot_create_ms": 378.7976,
+          "manifest_bytes": 120905,
+          "memory_file_bytes": 134217728,
+          "memory_file_allocated_bytes": 37416960,
+          "clones": [
+            {
+              "clone_index": 0,
+              "restore_ms": 114.087649,
+              "first_cmd_ms": 25.292881,
+              "http_ready_ms": 50.584979000000004,
+              "restore_cpu_user_ms": 90.564,
+              "restore_cpu_sys_ms": 22.168,
+              "rss_before_kib": 3584,
+              "rss_after_kib": 20632,
+              "incremental_rss_kib": 17048,
+              "pss_before_kib": 1680,
+              "pss_after_kib": 18728,
+              "incremental_pss_kib": 17048,
+              "mem_available_before_kib": 15235296,
+              "mem_available_after_kib": 15238148,
+              "http_ok": true,
+              "divergent_write_ok": true
+            },
+            {
+              "clone_index": 1,
+              "restore_ms": 106.390194,
+              "first_cmd_ms": 25.304262,
+              "http_ready_ms": 50.541903,
+              "restore_cpu_user_ms": 88.886,
+              "restore_cpu_sys_ms": 15.992,
+              "rss_before_kib": 20632,
+              "rss_after_kib": 37776,
+              "incremental_rss_kib": 17144,
+              "pss_before_kib": 18728,
+              "pss_after_kib": 20288,
+              "incremental_pss_kib": 1560,
+              "mem_available_before_kib": 15238336,
+              "mem_available_after_kib": 15254656,
+              "http_ok": true,
+              "divergent_write_ok": true
+            },
+            {
+              "clone_index": 2,
+              "restore_ms": 106.29028799999999,
+              "first_cmd_ms": 25.307445,
+              "http_ready_ms": 50.512498,
+              "restore_cpu_user_ms": 97.784,
+              "restore_cpu_sys_ms": 7.235,
+              "rss_before_kib": 37780,
+              "rss_after_kib": 54780,
+              "incremental_rss_kib": 17000,
+              "pss_before_kib": 20288,
+              "pss_after_kib": 22000,
+              "incremental_pss_kib": 1712,
+              "mem_available_before_kib": 15254096,
+              "mem_available_after_kib": 15252892,
+              "http_ok": true,
+              "divergent_write_ok": true
+            },
+            {
+              "clone_index": 3,
+              "restore_ms": 106.52583,
+              "first_cmd_ms": 25.285368,
+              "http_ready_ms": 50.535872000000005,
+              "restore_cpu_user_ms": 91.761,
+              "restore_cpu_sys_ms": 12.917,
+              "rss_before_kib": 54780,
+              "rss_after_kib": 72016,
+              "incremental_rss_kib": 17236,
+              "pss_before_kib": 22000,
+              "pss_after_kib": 23628,
+              "incremental_pss_kib": 1628,
+              "mem_available_before_kib": 15253088,
+              "mem_available_after_kib": 15251924,
+              "http_ok": true,
+              "divergent_write_ok": true
+            }
+          ],
+          "repeated_restore_attempts": 10,
+          "repeated_restore_successes": 10,
+          "fd_before": 4,
+          "fd_after": 4
+        }
+      }
+    },
+    "coding_agent_eval": {
+      "status": "NOT_RUN",
+      "reason": "separately approved compiler-equipped guest disk unavailable"
+    }
+  },
+  "manifest": {
+    "engine_commit": "c0ea09ccc20822c408d83f4d8c6a6462de5fd776",
+    "cargo_lock_sha256": "c60e56632c0a125da09ded5c68e68b9fe1d50cbc61e3c623fd1a54fb54b568b7",
+    "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "pinned_vmlinux_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+    "files": {
+      "sha256_bench": "90b72fc3111a32f4a2859448431cb6e0c07b624ab7a8f7443574e41a78181bde",
+      "memfd_ingest_bench": "3c1ce1116670b07e99c6cb952c28e1e20018be791e186fd7574ab1e23cb624ae",
+      "snapshot_bench": "0f4973862c9f8244fdbb2d7f017698c60442f100ee1f156756df05fe79e74c71",
+      "coding_agent_eval": "40024aca3ec30b204660ff5e96e9d67252039949f430e55d91bb94386d8362d9"
+    },
+    "execution_contracts": {
+      "sha256_bench": {
+        "requires_kvm": false,
+        "command": "./sha256_bench",
+        "env": {}
+      },
+      "memfd_ingest_bench": {
+        "requires_kvm": false,
+        "command": "./memfd_ingest_bench",
+        "env": {}
+      },
+      "snapshot_bench": {
+        "requires_kvm": true,
+        "command": "./snapshot_bench",
+        "env": {
+          "EXPENSIVE_TEST_KERNEL": "<path to vmlinux>",
+          "EXPENSIVE_TEST_INITRAMFS": "<path to guest-initramfs.cpio.gz>",
+          "EXPENSIVE_TEST_DISK": "<path to guest-disk.ext4>"
+        }
+      },
+      "coding_agent_eval": {
+        "requires_kvm": true,
+        "command": "./coding_agent_eval",
+        "env": {
+          "EXPENSIVE_TEST_KERNEL": "<path to vmlinux>",
+          "EXPENSIVE_TEST_INITRAMFS": "<path to guest-initramfs.cpio.gz>",
+          "EXPENSIVE_AGENT_DISK": "<path to guest-agent-disk.ext4>"
+        }
+      }
+    }
+  },
+  "qualification_manifest": {
+    "engine_commit": "c0ea09ccc20822c408d83f4d8c6a6462de5fd776",
+    "files": {
+      "kvm_integration": "a46efaf7756b94216e41f0faace04431f5bccccaeb82363b2002aeb9ba75afd9",
+      "adversarial": "e6e698f2589d86e8ef90fd1e93b65dd1a715589dcc02354c8d65eab21ee1eaf3",
+      "vertical_slice": "5050aeaae4db007c09d3b1ea39a6cde461c872f7dd27fc0672331c212fd2d719",
+      "vmlinux": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+      "guest-initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
+      "guest-disk.ext4": "0e5c363f000c72845e79902746bf8c41d1289a7bc4ff413ce4fe8e8e3cff0fc1"
+    }
+  },
+  "agent_disk_sha256": null,
+  "status": "PASS_REQUESTED_SCOPE"
+}
