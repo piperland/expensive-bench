@@ -1,7 +1,7 @@
 import copy, hashlib, io,json,pathlib,subprocess,tarfile,tempfile,unittest
 from handoff import CFG,CLI,COUNTS,NAMES,unpack
 from ab import orders,TARGETS,paired,METRICS
-from fixture import make_repo
+from fixture import make_repo,allowed_package_path
 class Frontier(unittest.TestCase):
     def test_balance(self):
         seq=list(orders(TARGETS,3,137))
@@ -35,6 +35,11 @@ class Frontier(unittest.TestCase):
             bad=copy.deepcopy(manifest);bad["source_commit"]="0"*40
             archive("provenance",bad)
             with self.assertRaises(ValueError):unpack(path/"provenance",path/"p","performance",False)
+    def test_ubuntu_gcc_helpers(self):
+        for name in ("cc1","collect2","lto-wrapper"):
+            self.assertTrue(allowed_package_path("/usr/libexec/gcc/x86_64-linux-gnu/13/"+name))
+        for path in ("/usr/libexec/other/cc1","/usr/libexec/gcc-fake/cc1","/usr/libexec/gcc/../../private/cc1","relative/cc1","/home/runner/cc1"):
+            self.assertFalse(allowed_package_path(path))
     def test_compiler_fixture_contract(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td);make_repo(p/"repo.tar")

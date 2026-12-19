@@ -2,6 +2,16 @@ name: Performance frontier qualification
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Run all gates or only the selected job"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - qualification
+          - comparison
 
 permissions:
   contents: read
@@ -12,6 +22,7 @@ concurrency:
 
 jobs:
   comparison:
+    if: inputs.scope == 'all' || inputs.scope == 'comparison'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -53,6 +64,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   qualification:
+    if: inputs.scope == 'all' || inputs.scope == 'qualification'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -77,7 +89,9 @@ jobs:
         run: python3 frontier/handoff.py qualification inputs
       - name: Build and preflight ephemeral compiler fixture
         continue-on-error: true
-        run: bash frontier/build-fixture.sh inputs/agent.ext4 frontier-evidence
+        run: |
+          set -euo pipefail
+          bash frontier/build-fixture.sh inputs/agent.ext4 frontier-evidence 2>&1 | tee frontier-evidence/fixture-build.log
       - name: Execute KVM suite and performance programs
         run: |
           set -euo pipefail

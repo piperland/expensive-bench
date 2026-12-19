@@ -41,6 +41,10 @@ def make_repo(out):
     with tarfile.open(out,"w") as t:
         for name,source in sorted(FILES.items()):
             b=source.encode();m=tarfile.TarInfo("calc-repo/"+name);m.size=len(b);m.mode=0o644;m.mtime=0;t.addfile(m,io.BytesIO(b))
+PACKAGE_ROOTS=("/usr/bin/","/bin/","/usr/lib/","/lib/","/lib64/","/usr/include/","/usr/libexec/gcc/")
+def allowed_package_path(path):
+    path=pathlib.PurePosixPath(path)
+    return path.is_absolute() and ".." not in path.parts and str(path).startswith(PACKAGE_ROOTS)
 def build(stage,record):
     stage.mkdir(parents=True,exist_ok=False)
     for d in ("bin","usr/bin","usr/lib","usr/include","lib","lib64","tmp","workspace","dev","proc","sys","etc"): (stage/d).mkdir(parents=True,exist_ok=True)
@@ -63,7 +67,7 @@ def build(stage,record):
     copied={}
     def copy(src,dst=None,check=True):
         src=pathlib.Path(src)
-        if not src.is_absolute() or not src.is_file() or not str(src).startswith(("/usr/bin/","/bin/","/usr/lib/","/lib/","/lib64/","/usr/include/")):raise ValueError("invalid package input "+str(src))
+        if not src.is_file() or not allowed_package_path(src) or not allowed_package_path(src.resolve()):raise ValueError("invalid package input "+str(src))
         dst=pathlib.Path(dst or str(src).lstrip("/"));out=stage/dst
         if dst.is_absolute() or ".." in dst.parts:raise ValueError("bad destination")
         if out.exists():return
