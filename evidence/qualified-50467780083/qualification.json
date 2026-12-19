@@ -1,0 +1,54 @@
+{
+  "engine_commit": "238b92374542ce31f331022332a705235aa06123",
+  "archive_sha256": "1918e20c67c7a48ceb8971a66580046ee1f444eb6a6bdc35da103ca7b8241300",
+  "archive_format": "full",
+  "expected_total": 23,
+  "suites": {
+    "kvm_integration": {
+      "status": "PASS",
+      "expected": 12,
+      "exit_code": 0,
+      "timed_out": false,
+      "log_overflow": false,
+      "result_lines": [
+        [
+          "ok",
+          "12",
+          "0",
+          "0"
+        ]
+      ]
+    },
+    "adversarial": {
+      "status": "PASS",
+      "expected": 5,
+      "exit_code": 0,
+      "timed_out": false,
+      "log_overflow": false,
+      "result_lines": [
+        [
+          "ok",
+          "5",
+          "0",
+          "0"
+        ]
+      ]
+    },
+    "vertical_slice": {
+      "status": "PASS",
+      "expected": 6,
+      "exit_code": 0,
+      "timed_out": false,
+      "log_overflow": false,
+      "result_lines": [
+        [
+          "ok",
+          "6",
+          "0",
+          "0"
+        ]
+      ]
+    }
+  },
+  "status": "PASS"
+}

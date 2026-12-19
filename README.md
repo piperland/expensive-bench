@@ -4,6 +4,7 @@ A standalone, public benchmark project for Linux hardware virtualization and com
 
 ## Current evidence
 
+- **[238b9237 independently qualified](evidence/qualified-50467780083/README.md):** all 23/23 hardware tests and 120/120 same-host comparison executions passed (Expensive 50/50, Firecracker 50/50, native 20/20). See the [numerical summary](evidence/qualified-50467780083/summary.json). Nested KVM and synthetic workload; no global efficiency or commercial qualification claim.
 - [KVM capability gate](https://github.com/piperland/expensive-bench/actions/runs/50399675402): real x86-64 guest execution, I/O, halt, guest memory write and dirty-page logging passed on a standard Ubuntu x64 hosted runner.
 - [Discovery baseline](https://github.com/piperland/expensive-bench/actions/runs/50400473471): Firecracker v1.18.0 and native control; 70/70 successful executions, including five boot profiles and two batches each at concurrency 1, 2, 4 and 8. The [raw numerical record](evidence/discovery-50400473471/results.json) and input provenance are preserved in this repository.
 - [Pinned reproduction](https://github.com/piperland/expensive-bench/actions/runs/50401439628): 70/70 executions and six observer regression tests passed with checksum-pinned inputs and process CPU accounting. The [numerical record](evidence/pinned-50401439628/results.json) is preserved. Pair future comparisons on one runner.
