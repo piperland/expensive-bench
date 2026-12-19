@@ -143,6 +143,15 @@ def run_program(executable, env, work, out, timeout):
 def positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
+def validate_storage(report, logical_key, allocated_key, expected_mib):
+    logical, allocated = report[logical_key], report[allocated_key]
+    if type(logical) is not int or logical != expected_mib * 1024**2:
+        raise ValueError("snapshot logical bytes do not match configured memory")
+    # st_blocks is allocation telemetry, not an authenticated identity field.
+    # Filesystem metadata/rounding can make allocated bytes exceed logical bytes.
+    if type(allocated) is not int or allocated < 0 or allocated % 512:
+        raise ValueError("invalid snapshot allocated byte count")
+
 def validate_output(name, output):
     if name == "sha256_bench":
         pattern = re.compile(r"\S+: bytes=(\d+) chunk=(\d+) elapsed_ms=(\d+(?:\.\d+)?) throughput_mib_s=(\d+(?:\.\d+)?) backend=(\S+) digest=([0-9a-f]{16})")
@@ -198,6 +207,7 @@ def validate_output(name, output):
                 raise ValueError("snapshot clone indices mismatch")
             if s["repeated_restore_attempts"] != 10 or s["repeated_restore_successes"] != 10 or s["fd_before"] != s["fd_after"]:
                 raise ValueError("snapshot restore/reclamation mismatch")
+            validate_storage(s, "memory_file_bytes", "memory_file_allocated_bytes", 128)
             if not all(positive(s[k]) for k in ("boot_to_ready_ms","snapshot_create_ms","manifest_bytes","memory_file_bytes")):
                 raise ValueError("snapshot timing/size missing")
     elif name == "coding_agent_eval":
@@ -206,6 +216,7 @@ def validate_output(name, output):
             report["host_disk_persisted"] is not True or report["fd_before"] != report["fd_after"] or
             [s["step"] for s in report["steps"]] != expected or not all(s["ok"] is True for s in report["steps"])):
             raise ValueError("coding-agent correctness/reclamation mismatch")
+        validate_storage(report, "snapshot_memory_bytes", "snapshot_memory_allocated_bytes", 256)
         for k in ("provision_to_ready_ms","extract_ms","compile_and_initial_test_ms","edit_recompile_and_verify_ms",
                   "snapshot_create_ms","restore_ms","restore_to_first_cmd_ms","followup_verify_ms","destroy_ms","total_wall_ms"):
             if not positive(report[k]):

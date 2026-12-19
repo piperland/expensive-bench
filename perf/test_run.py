@@ -6,7 +6,7 @@ import tarfile
 import tempfile
 import unittest
 
-from run import extract_performance, validate_output, NAMES, ENV_KEYS
+from run import extract_performance, validate_output, validate_storage, NAMES, ENV_KEYS
 
 COMMIT = "a" * 40
 KERNEL = "b" * 64
@@ -55,12 +55,23 @@ class Tests(unittest.TestCase):
     def test_snapshot_requires_all_clones(self):
         s={"vcpus":1,"clones":[{"clone_index":i,"http_ok":True,"divergent_write_ok":True} for i in range(4)],
            "repeated_restore_attempts":10,"repeated_restore_successes":10,"fd_before":4,"fd_after":4,
-           "boot_to_ready_ms":1,"snapshot_create_ms":1,"manifest_bytes":1,"memory_file_bytes":1}
+           "boot_to_ready_ms":1,"snapshot_create_ms":1,"manifest_bytes":1,"memory_file_bytes":128*1024**2,"memory_file_allocated_bytes":4096}
         t={**s,"vcpus":2}
         validate_output("snapshot_bench",json.dumps({"vcpu_1":s,"vcpu_2":t}))
         t={**t,"repeated_restore_successes":9}
         with self.assertRaises(ValueError):
             validate_output("snapshot_bench",json.dumps({"vcpu_1":s,"vcpu_2":t}))
+
+    def test_storage_sizes_required(self):
+        for mib in (128, 256):
+            good={"logical":mib*1024**2, "allocated":4096}
+            validate_storage(good,"logical","allocated",mib)
+            for bad in ({**good,"logical":0}, {**good,"allocated":-512},
+                        {**good,"allocated":True}, {**good,"allocated":3}):
+                with self.assertRaises(ValueError):
+                    validate_storage(bad,"logical","allocated",mib)
+            with self.assertRaises(KeyError):
+                validate_storage({"logical":good["logical"]},"logical","allocated",mib)
 
     def test_memfd_denominators(self):
         good="128MiB: bytes=134217728 runs=5 p50_ms=3.00 throughput_mib_s=40000.00 samples=[1,2,3,4,5]\n256MiB: bytes=268435456 runs=5 p50_ms=3.00 throughput_mib_s=40000.00 samples=[1,2,3,4,5]\n"
