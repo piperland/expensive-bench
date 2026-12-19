@@ -23,7 +23,9 @@ PROFILES = {
     "trust_cpu": BASE + " random.trust_cpu=on",
     "optimized": BASE + " pci=off nomodules random.trust_cpu=on",
 }
-EXPECTED_SUM = 500000500000
+EXPECTED_PRIMES = 1229
+EXPECTED_CHECKSUM = b'e71f1f2b0d47a648'
+EXPECTED_PROTOCOL = ['init', 'guest_ready', 'ready', 'guest_result', 'result', 'shutdown', 'done']
 MAX_CAPTURE = 1024 * 1024
 
 def digest(path):
@@ -52,7 +54,7 @@ def command(target, args, profile, folder):
         return [str(args.expensive), "run", "--kernel", str(args.kernel),
                 "--initramfs", str(args.initramfs), "--cmdline", cmdline,
                 "--memory-mib", str(args.memory), "--vcpus", "1",
-                "--timeout-ms", "10000", "--echo-console"]
+                "--timeout-ms", "10000", "--echo-console", "--expect-qualification"]
     config = folder / "firecracker.json"
     config.write_text(json.dumps({
         "boot-source": {"kernel_image_path": str(args.kernel),
@@ -76,7 +78,7 @@ def run_one(target, args, profile, folder):
     folder.mkdir(parents=True, exist_ok=False)
     cmd = command(target, args, profile, folder)
     observation = {"target": target, "profile": profile, "command": cmd,
-                   "marker_order": [], "peak_sampled_memory_kib": {}, "memory_samples": 0,
+                   "marker_order": [], "guest_protocol": [], "peak_sampled_memory_kib": {}, "memory_samples": 0,
                    "status": "FAIL"}
     usage = None
     captured = bytearray()
@@ -131,15 +133,28 @@ def run_one(target, args, profile, folder):
                         pending = bytearray(rest)
                         line = line.rstrip(b"\r")
                         kind = None
-                        if line == b"BENCH_READY":
-                            kind = "ready"
+                        protocol = None
+                        if line == b"EXPENSIVE_USERSPACE_INIT":
+                            protocol = "init"
+                        elif line == b"EXPENSIVE_READY":
+                            protocol = "guest_ready"
+                        elif line.startswith(b"EXPENSIVE_RESULT:"):
+                            protocol = "guest_result"
+                            if line != b"EXPENSIVE_RESULT:primes=1229,checksum=0x" + EXPECTED_CHECKSUM:
+                                observation["error"] = "incorrect guest qualification result"
+                        elif line == b"EXPENSIVE_SHUTDOWN":
+                            protocol = "shutdown"
+                        elif line == b"BENCH_READY":
+                            kind = protocol = "ready"
                         elif line == b"BENCH_DONE":
-                            kind = "done"
-                        elif match := re.fullmatch(rb"BENCH_RESULT sum=(\d+) work_ns=(\d+)", line):
-                            kind = "result"
-                            if int(match[1]) != EXPECTED_SUM or int(match[2]) <= 0:
-                                observation["error"] = "incorrect workload result"
-                            work_ns = int(match[2])
+                            kind = protocol = "done"
+                        elif match := re.fullmatch(rb"BENCH_RESULT primes=(\d+) checksum=0x([0-9a-f]{16}) work_ns=(\d+)", line):
+                            kind = protocol = "result"
+                            if int(match[1]) != EXPECTED_PRIMES or match[2] != EXPECTED_CHECKSUM or int(match[3]) <= 0:
+                                observation["error"] = "incorrect benchmark workload result"
+                            work_ns = int(match[3])
+                        if protocol:
+                            observation["guest_protocol"].append(protocol)
                         if kind:
                             observation["marker_order"].append(kind)
                             stamps.setdefault(kind, (when - start) / 1e6)
@@ -174,6 +189,7 @@ def run_one(target, args, profile, folder):
     (folder / "console.log").write_bytes(captured)
     if (p.returncode == 0 and "error" not in observation and
         observation["marker_order"] == ["ready", "result", "done"] and
+        observation["guest_protocol"] == EXPECTED_PROTOCOL and
         work_ns is not None):
         observation["status"] = "PASS"
     else:
@@ -231,8 +247,8 @@ def main():
     a.out.mkdir(parents=True, exist_ok=False)
     rng = random.Random(137)
     profiles = ["optimized"] if a.smoke or targets == ["native"] else list(PROFILES)
-    result = {"schema_version": 1, "seed": 137, "memory_mib": a.memory, "vcpus": 1,
-              "host_uname": list(os.uname()), "profiles": {p: PROFILES[p] for p in profiles},
+    result = {"schema_version": 2, "workload_id": "sieve10000-xorshift64star1000000-v1", "seed": 137, "memory_mib": a.memory, "vcpus": 1,
+              "host_uname": list(os.uname()), "memory_sample_scope": "launch_pid_only; missing PSS not zero", "profiles": {p: PROFILES[p] for p in profiles},
               "inputs": {n: {"path": str(getattr(a, n)), "sha256": digest(getattr(a, n))}
                          for n in ("kernel", "initramfs", "firecracker", "expensive", "native") if getattr(a, n)},
               "warmups": [], "samples": [], "density_batches": [], "summary": {}}

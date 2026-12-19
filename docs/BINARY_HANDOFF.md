@@ -6,7 +6,7 @@ The benchmark repository intentionally has no private engine source. Build and r
 
 - Name: `expensive-linux-x86_64`
 - Format: executable Linux x86-64 ELF, compatible with Ubuntu 24.04
-- Commands: `doctor --json` and `run --kernel PATH --initramfs PATH --cmdline ARGS --memory-mib N --vcpus 1 --timeout-ms 10000 --echo-console`
+- Commands: `doctor --json` and `run --kernel PATH --initramfs PATH --cmdline ARGS --memory-mib N --vcpus 1 --timeout-ms 10000 --echo-console --expect-qualification`
 - Record exact source commit, build profile, toolchain, dependency lockfile digest and SHA-256 of the binary.
 - Review for embedded secret data, private absolute paths, and accidental debug information before intentional public distribution.
 
@@ -14,7 +14,7 @@ An authorized maintainer publishes the approved asset on a versioned public rele
 
 ## Hardware correctness asset
 
-Name the archive `expensive-kvm-qualification-x86_64.tar.gz`. It must contain exactly the following regular files at the archive root, with no symlinks, directories, or additional files:
+Build a full private archive named `expensive-kvm-qualification-x86_64.tar.gz`. For public releases prefer the kernel-free version described below. The full archive contains exactly the following regular files at the archive root, with no symlinks, directories, or additional files:
 
 | File | Purpose |
 | --- | --- |
@@ -38,6 +38,6 @@ The archived tests exercise an explicitly identified engine build; the archive h
 
 ## First public qualification handoff (1e659fe9)
 
-The private TL archive is preserved unchanged. For public test releases, use `expensive-kvm-qualification-x86_64-no-kernel.tar.gz`, containing the original manifest and the five non-kernel members, byte-identical to the TL archive. The workflow fetches the kernel directly from Firecracker's public CI artifact URL and requires the pinned SHA-256 `e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2` as well as the manifest's check. For future kernel changes, explicitly review the new upstream URL and hash before changing the workflow. The local qualifier still accepts the original complete archive without `--kernel`.
+The private TL archive is preserved unchanged. For public test releases, use `expensive-kvm-qualification-x86_64-no-kernel.tar.gz`, containing the original manifest and the five non-kernel members, byte-identical to the TL archive. The workflow fetches the kernel directly from Firecracker's public CI artifact URL and requires the pinned SHA-256 `e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2` as well as the manifest's check. For future kernel changes, explicitly review the new upstream URL and hash before changing the workflow. The local qualifier accepts the original complete archive without `--kernel`. For an already-published full archive, dispatch with `archive_format: full` and its exact hash; this requires the embedded kernel to match the independently downloaded upstream kernel before executing any tests. The default remains `kernel-free`; there is no automatic fallback to another asset.
 
 The test log cap limits captured stdout/stderr without imposing a file-size limit on the guest snapshots or disks.

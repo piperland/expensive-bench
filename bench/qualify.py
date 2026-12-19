@@ -29,8 +29,10 @@ def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
-def unpack(archive, dest, external_kernel=None):
-    required = set(LIMITS) - ({"vmlinux"} if external_kernel else set())
+def unpack(archive, dest, external_kernel=None, embedded_kernel=False):
+    if embedded_kernel and external_kernel is None:
+        raise ValueError("embedded kernel mode requires pinned external kernel")
+    required = set(LIMITS) - ({"vmlinux"} if external_kernel and not embedded_kernel else set())
     seen = set()
     dest.mkdir(parents=True, exist_ok=False)
     with tarfile.open(archive, "r|gz") as tar:
@@ -48,6 +50,8 @@ def unpack(archive, dest, external_kernel=None):
     if external_kernel:
         if not external_kernel.is_file() or not 0 < external_kernel.stat().st_size <= LIMITS["vmlinux"]:
             raise ValueError("invalid upstream kernel")
+        if embedded_kernel and digest(dest / "vmlinux") != digest(external_kernel):
+            raise ValueError("embedded kernel does not match upstream kernel")
         shutil.copyfile(external_kernel, dest / "vmlinux")
     manifest = json.loads((dest / "manifest.json").read_text())
     if not re.fullmatch(r"[0-9a-f]{40}", manifest.get("engine_commit", "")):
@@ -114,8 +118,8 @@ def run_suite(executable, count, env, log):
                 p.wait(timeout=5)
             p.stdout.close()
     text = log.read_text(errors="replace")
-    matches = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
-    passed = p.returncode == 0 and not timed_out and not overflow and matches == [(str(count), "0", "0")]
+    matches = re.findall(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+    passed = p.returncode == 0 and not timed_out and not overflow and matches == [("ok", str(count), "0", "0")]
     return {"status": "PASS" if passed else "FAIL", "expected": count,
             "exit_code": p.returncode, "timed_out": timed_out, "log_overflow": overflow,
             "result_lines": matches}
@@ -125,19 +129,21 @@ def main():
     parser.add_argument("--archive", required=True, type=pathlib.Path)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--out", required=True, type=pathlib.Path)
-    parser.add_argument("--kernel", type=pathlib.Path, help="External upstream kernel for a kernel-free archive")
+    parser.add_argument("--kernel", type=pathlib.Path, help="Pinned external upstream kernel")
+    parser.add_argument("--embedded-kernel", action="store_true", help="Accept explicitly selected full archive; verify kernel against upstream")
     a = parser.parse_args()
     if not re.fullmatch(r"[0-9a-fA-F]{64}", a.sha256) or digest(a.archive) != a.sha256.lower():
         parser.error("archive SHA-256 mismatch")
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=False)
     assets = a.out.parent / "qualification-inputs"
-    manifest = unpack(a.archive, assets, a.kernel)
+    manifest = unpack(a.archive, assets, a.kernel, a.embedded_kernel)
     env = dict(os.environ)
     env.update(EXPENSIVE_TEST_KERNEL=str(assets / "vmlinux"),
                EXPENSIVE_TEST_INITRAMFS=str(assets / "guest-initramfs.cpio.gz"),
                EXPENSIVE_TEST_DISK=str(assets / "guest-disk.ext4"))
     result = {"engine_commit": manifest["engine_commit"], "archive_sha256": a.sha256.lower(),
+              "archive_format": "full" if a.embedded_kernel else "kernel-free",
               "expected_total": sum(COUNTS.values()), "suites": {}}
     for name, count in COUNTS.items():
         result["suites"][name] = run_suite(assets / name, count, env, a.out / (name+".log"))

@@ -8,9 +8,17 @@ on:
         required: true
         type: string
       archive_sha256:
-        description: 'SHA-256 of expensive-kvm-qualification-x86_64-no-kernel.tar.gz'
+        description: 'SHA-256 of the exact selected public archive'
         required: true
         type: string
+      archive_format:
+        description: 'Select the exact published archive format; full requires upstream kernel byte parity'
+        required: true
+        type: choice
+        default: kernel-free
+        options:
+          - kernel-free
+          - full
 
 permissions:
   contents: read
@@ -26,6 +34,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
       ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+      ARCHIVE_FORMAT: ${{ inputs.archive_format }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -49,8 +58,13 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]
           [[ "$ARCHIVE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+          case "$ARCHIVE_FORMAT" in
+            kernel-free) asset=expensive-kvm-qualification-x86_64-no-kernel.tar.gz ;;
+            full) asset=expensive-kvm-qualification-x86_64.tar.gz ;;
+            *) exit 2 ;;
+          esac
           curl --proto '=https' --fail --location --max-time 120 --max-filesize 536870912 \
-            "https://github.com/piperland/expensive-bench/releases/download/$RELEASE_TAG/expensive-kvm-qualification-x86_64-no-kernel.tar.gz" \
+            "https://github.com/piperland/expensive-bench/releases/download/$RELEASE_TAG/$asset" \
             --output qualification.tar.gz
           printf '%s  %s\n' "${ARCHIVE_SHA256,,}" qualification.tar.gz | sha256sum -c
       - name: Fetch exact upstream Linux kernel
@@ -65,7 +79,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 bench/qualify.py --archive qualification.tar.gz --sha256 "$ARCHIVE_SHA256" --kernel qualification-vmlinux --out evidence/test-results
+          args=(--archive qualification.tar.gz --sha256 "$ARCHIVE_SHA256" --kernel qualification-vmlinux --out evidence/test-results)
+          if [[ "$ARCHIVE_FORMAT" == full ]]; then args+=(--embedded-kernel); fi
+          python3 bench/qualify.py "${args[@]}"
       - name: Preserve qualification logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
