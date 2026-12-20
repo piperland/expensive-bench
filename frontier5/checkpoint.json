@@ -1,0 +1,31 @@
+{
+  "engine_commit": "7a468859dfe479a0f35485aa647f283320cc4b32",
+  "source_tree": "d42e35c08fff777c5dbfea874195d91ba50d3155",
+  "lock_sha256": "c60e56632c0a125da09ded5c68e68b9fe1d50cbc61e3c623fd1a54fb54b568b7",
+  "release_tag": "qualification-7a468859",
+  "assets": {
+    "expensive-linux-x86_64": "1fc26f47c83694b1ce41bfcb5e407b82b905170c715b71dc131770d4a04d34f8",
+    "expensive-linux-x86_64-musl": "2091d870ee313977a1254845066c7e95d5ef0f657bc68f4362bf9850808ef4ab",
+    "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": "b10a0b4c191eed841a86068b65659708c828e2b40e0afbb3ecdab4ef949ba22f",
+    "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": "7d042dc276338a7f8e38c5f614bbf4e623ef4c7f094a2d7aa6614756b0e500a0",
+    "expensive-perf-qualify-x86_64.tar.gz": "5bd92c7484b4b41a276bb6570172c69cc4f95f021ffd69ef020799be72755161"
+  },
+  "baseline_release": "qualification-5da91f2d",
+  "baseline_sha256": "74a3b92b7fff6c4cb3482b19351af81478417aefc712225afc2a60b5501c726a",
+  "qualification_kernel_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+  "benchmark_kernel_key": "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188",
+  "benchmark_kernel_sha256": "008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4",
+  "firecracker_archive_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+  "previous_release": "qualification-5da91f2d",
+  "previous_sha256": "81980d338dd0d3beed328bf1f22b0a52674888a1cefe2c6af6018800074879da",
+  "guest_fixture_sha256": {
+    "guest-initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
+    "guest-disk.ext4": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4"
+  },
+  "manifest_schema_version": 1,
+  "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "cli_bytes": {
+    "expensive-linux-x86_64": 1722968,
+    "expensive-linux-x86_64-musl": 1848520
+  }
+}
