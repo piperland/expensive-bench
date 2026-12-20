@@ -49,7 +49,7 @@ def memstats(pid):
 def command(target, args, profile, folder):
     if target == "native":
         return [str(args.native)]
-    cmdline = PROFILES[profile]
+    cmdline = getattr(args, "cmdline", None) or PROFILES[profile]
     if target == "expensive":
         return [str(args.expensive), "run", "--kernel", str(args.kernel),
                 "--initramfs", str(args.initramfs), "--cmdline", cmdline,
@@ -89,7 +89,8 @@ def run_one(target, args, profile, folder):
     start = time.perf_counter_ns()
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, start_new_session=True, bufsize=0)
+                             stderr=subprocess.STDOUT, start_new_session=True, bufsize=0,
+                             env=getattr(args, "env", None))
     except OSError as ex:
         observation["error"] = str(ex)
         return observation
@@ -290,3 +291,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
