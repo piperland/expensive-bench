@@ -1,0 +1,58 @@
+{
+  "engine_commit": "c9398b3f6c0bece567a572d0d675504128f711a4",
+  "source_tree": "cabfe397bc164380ac3c50b511b01b0c13103745",
+  "release_tag": "qualification-c9398b3f",
+  "assets": {
+    "expensive-linux-x86_64": "3df7195b8773ba5540f2710bde85d3b64914ebdfe6f77c7f70b643af764b0351",
+    "expensive-linux-x86_64-musl": "d0820dd6c4043f6a76e3fcd04ade2da3ad7c7b77559461be5b5fcdc379273499",
+    "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": "a85a9959b1af6426552c39e9a63992ef34c1afc076509ea8cb5206c1ff6eb152",
+    "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": "73c4c989a4629bd8078b9c4f28647379966ae8a9970c780d65b88ad5545bad84",
+    "expensive-perf-qualify-x86_64.tar.gz": "75f27359597ef242a69f49cf3478db8303ef271f126b48378e92f770c6a1bc4f",
+    "expensive-comparison-fixture-v1-x86_64.tar.gz": "84d310d73ba6dbf2900a7832fe26231aa039a67c2a8788945041aff0a8e1d566"
+  },
+  "baseline_release": "qualification-4ffbc131",
+  "baseline_sha256": "c111a63ebf1f7fc20dedd4c9e7538432017534c01f01b58d83217ace0e2985c0",
+  "qualification_kernel_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+  "benchmark_kernel_key": "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188",
+  "benchmark_kernel_sha256": "008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4",
+  "firecracker_archive_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+  "previous_release": "qualification-4ffbc131",
+  "previous_sha256": "ae4877bed2ec126bbcb21b4abaec4f938f0bbeb4875a04eccc1fc19ca35f24ab",
+  "guest_fixture_sha256": {
+    "initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
+    "disk.ext4": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4"
+  },
+  "manifest_schema_version": 1,
+  "cli_bytes": {
+    "expensive-linux-x86_64": 1742376,
+    "expensive-linux-x86_64-musl": 1869000
+  },
+  "parent_baseline": "4ffbc131db511f6101a9da579829271a7d465aa1",
+  "branch": "recovery/frontier-vii-efficiency",
+  "direct_predecessor": "c32fed8513d1e176244703f009669fd08cab8f36",
+  "asset_bytes": {
+    "expensive-linux-x86_64": 1742376,
+    "expensive-linux-x86_64-musl": 1869000,
+    "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": 2913912,
+    "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": 3180895,
+    "expensive-perf-qualify-x86_64.tar.gz": 1732835,
+    "expensive-comparison-fixture-v1-x86_64.tar.gz": 395940
+  },
+  "manifest_sha256": {
+    "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": "aef0b8ac7f52f1fa102d39a51009aca771525062baa13868ec334f94d6cfa580",
+    "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": "8a9b07077b1c125f5f6f42c34baefcb1fa925582739b8cd686380251d00e7e6a",
+    "expensive-perf-qualify-x86_64.tar.gz": "107a723580c0d9b8981a556f604cd9b5b34e176e9f38d2d6ba82e8c1b644ceae"
+  },
+  "comparison_fixture": "expensive-comparison-fixture-v1-x86_64.tar.gz",
+  "comparison_fixture_manifest_sha256": "61e47be0406f7ba27dcdb07c656adeb873af3be3c04599c4cedc0ca40b3ee384",
+  "comparison_fixture_payloads": {
+    "comparison-initramfs-v1.cpio.gz": {
+      "sha256": "a7ae7af2dd5df7df0c92d07a9c14917166d529a35837f8d0141900ccc81f4726",
+      "size_bytes": 376204
+    },
+    "comparison-disk-v1.ext4": {
+      "sha256": "b5e4f4a6c9dad990f29076b46d5281f4c7df37e3d367bfe2a2fb8cb8d1bb74e0",
+      "size_bytes": 16777216
+    }
+  }
+}

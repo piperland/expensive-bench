@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "fixture_id": "expensive-comparison-warm-v1",
+  "fixture_role": "minimal_warm_comparison",
+  "description": "Separately versioned minimal guest fixture for matched Expensive vs. Firecracker warm-snapshot clone comparisons (EXP-VII-15). Includes native C serial agent_fc protocol (PING, WRITE_DISK, READ_DISK) without requiring /bin/sh.",
+  "compatible_workloads": [
+    "warm-clone"
+  ],
+  "incompatible_workloads": [
+    "coding-agent"
+  ],
+  "native_guest_protocol": {
+    "kernel_cmdline_arg": "expensive.mode=agent_fc",
+    "ready_marker": "EXPENSIVE_AGENT_FC_READY",
+    "commands": [
+      "PING:<tag>",
+      "WRITE_DISK:<tag>:<marker>",
+      "READ_DISK:<tag>"
+    ],
+    "requires_guest_shell": false,
+    "virtio_console_control_frame_supported": true
+  },
+  "build_provenance": {
+    "builder_script": "scripts/build-guest-fixture.sh",
+    "reproducible_build_command": "bash scripts/build-guest-fixture.sh <out_dir>",
+    "compiler": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
+    "compiler_flags": "-static -O2 -pthread -Wall -Wextra -Werror",
+    "mkfs_ext4": "mke2fs 1.47.0 (5-Feb-2023)",
+    "determinism": {
+      "cpio_format": "newc",
+      "cpio_mtime": 0,
+      "cpio_uid_gid": "0:0",
+      "gzip_mtime": 0,
+      "ext4_fake_time": 1700000000,
+      "ext4_uuid": "45585045-4e53-4956-4543-4f4d50563031",
+      "ext4_hash_seed": "45585045-4e53-4956-4543-4f4d50563031"
+    }
+  },
+  "artifacts": {
+    "initramfs": {
+      "filename": "comparison-initramfs-v1.cpio.gz",
+      "size_bytes": 376204,
+      "sha256": "a7ae7af2dd5df7df0c92d07a9c14917166d529a35837f8d0141900ccc81f4726"
+    },
+    "disk": {
+      "filename": "comparison-disk-v1.ext4",
+      "size_bytes": 16777216,
+      "sha256": "b5e4f4a6c9dad990f29076b46d5281f4c7df37e3d367bfe2a2fb8cb8d1bb74e0"
+    }
+  },
+  "separate_fixture_identities": {
+    "historical_kvm_qualification": {
+      "fixture_role": "historical_kvm_qualification",
+      "preserved_untouched": true,
+      "supports_native_agent_fc_warm_clone": false,
+      "compatible_workloads": [
+        "kvm-qualification",
+        "expensive-isolated-warm"
+      ],
+      "incompatible_workloads": [
+        "warm-clone",
+        "coding-agent"
+      ],
+      "artifacts": {
+        "vmlinux_omitted_reference": {
+          "filename": "vmlinux",
+          "sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
+        },
+        "initramfs": {
+          "filename": "initramfs.cpio.gz",
+          "size_bytes": 376031,
+          "sha256": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494"
+        },
+        "disk": {
+          "filename": "disk.ext4",
+          "size_bytes": 16777216,
+          "sha256": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4"
+        }
+      }
+    },
+    "coding_agent_comparison": {
+      "fixture_role": "coding_agent_comparison",
+      "builder_script": "scripts/build-coding-agent-disk.sh",
+      "requires_guest_shell": true,
+      "guest_memory_mib": 256,
+      "compatible_workloads": [
+        "coding-agent"
+      ],
+      "incompatible_workloads": [
+        "warm-clone"
+      ],
+      "notes": "Requires full Linux userspace (/mnt/bin/sh and C toolchain) on the ext4 disk; minimal 16 MiB warm-comparison disks are incompatible."
+    }
+  }
+}
