@@ -27,6 +27,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from runner import (  # noqa: E402
+    _run_in_cgroup,
+    _terminate_trial_group,
     build_schedule,
     classify_termination,
     map_raw_producer_to_trial,
@@ -412,6 +414,118 @@ class TestFrontier11V2(unittest.TestCase):
             )
             self.assertEqual(res_fail.returncode, 1)
 
+
+    def test_14_timeout_kills_entire_process_group_and_confirms_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            # Spawn a child that spawns a detached-ish grandchild in the same session/pgroup
+            script = (
+                "import os, subprocess, sys, time; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({str(pid_file)!r}, 'w').write(str(gc.pid)); "
+                "time.sleep(60)"
+            )
+            rc, timed_out, _out, _err, _wall, cleanup = _run_in_cgroup(
+                [sys.executable, "-c", script],
+                {},
+                None,
+                timeout_s=0.4,
+                cleanup_grace_s=2.0,
+            )
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertTrue(cleanup["cleanup_confirmed"], msg=cleanup)
+            self.assertTrue(cleanup["process_group_empty"], msg=cleanup)
+            self.assertEqual(cleanup["remaining_pids"], [])
+            # Verify grandchild PID is gone (ESRCH)
+            self.assertTrue(pid_file.exists())
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Verify grandchild PID is gone or already dead/zombie (never running)
+            stat_path = Path(f"/proc/{gc_pid}/stat")
+            if stat_path.exists():
+                stat = stat_path.read_text(encoding="utf-8")
+                state = stat[stat.rfind(")") + 2 :].split()[0]
+                self.assertIn(state, ("Z", "X"), msg=f"grandchild still alive: {stat}")
+
+    def test_15_mock_cgroup_kill_and_emptiness_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "trial_cg"
+            cg.mkdir()
+            procs = cg / "cgroup.procs"
+            kill_file = cg / "cgroup.kill"
+            procs.write_text("", encoding="utf-8")
+            kill_file.write_text("", encoding="utf-8")
+
+            class FakeProc:
+                pid = 99999999  # non-existent PID, safe for killpg ESRCH
+                def poll(self):
+                    return -9
+
+            cleanup = _terminate_trial_group(FakeProc(), cg, grace_s=0.3)
+            self.assertTrue(cleanup["cleanup_confirmed"], msg=cleanup)
+            self.assertIn("cgroup_kill", cleanup["cleanup_method"])
+            self.assertEqual(kill_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(cleanup["remaining_pids"], [])
+
+    def test_16_nonempty_residual_cgroup_reports_unconfirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "trial_cg"
+            cg.mkdir()
+            # Simulate our own PID stuck in cgroup.procs (runner explicitly refuses to kill self)
+            import os as _os
+            (cg / "cgroup.procs").write_text(f"{_os.getpid()}\n", encoding="utf-8")
+
+            class FakeProc:
+                pid = 99999999
+                def poll(self):
+                    return -9
+
+            cleanup = _terminate_trial_group(FakeProc(), cg, grace_s=0.15)
+            self.assertFalse(cleanup["cleanup_confirmed"])
+            self.assertEqual(cleanup["remaining_pids"], [_os.getpid()])
+
+    def test_17_session_budget_reserves_upload_time_and_retains_15_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            dummy_disk = Path(tmp) / "agent.ext4"
+            dummy_disk.write_bytes(b"ext4")
+
+            bundle, report = run_session(
+                output_dir=out_dir,
+                pairs=15,
+                competitive=True,
+                cgroup_parent=Path(tmp) / "unused",
+                pinned_identities=PINNED_IDENTITIES,
+                agent_ext4=dummy_disk,
+                trial_timeout_s=180,
+                session_budget_s=60,  # smaller than 1 trial_timeout_s => stops before Pair 1
+                upload_reserve_s=420,
+                trial_executor=lambda item, _o, _b: self.fail("should not launch trial inside upload reserve"),
+            )
+            self.assertEqual(bundle["session_status"], "DEADLINE_RESERVE_STOP")
+            self.assertIsNotNone(bundle["deadline_stop_reason"])
+            self.assertEqual(bundle["declared_pairs"], 15)
+            self.assertEqual(bundle["declared_trials"], 30)
+            self.assertEqual(len(bundle["trials"]), 30)
+            self.assertEqual(bundle["checkpoint_state"]["unattempted_trials"], 30)
+            self.assertFalse(report["valid"])
+            self.assertEqual(report["summary"]["declared_trials"], 30)
+            self.assertEqual(report["summary"]["status_counts"].get("UNATTEMPTED"), 30)
+
+    def test_18_registered_workflow_path_used(self) -> None:
+        repo_root = SCRIPT_DIR.parent
+        wf_dir = repo_root / ".github" / "workflows"
+        registered = wf_dir / "frontier-vii-c9398b3f-coding-agent-v3.yml"
+        unregistered = wf_dir / "frontier-xi-c9398b3f-calc-repo-paired.yml"
+        self.assertTrue(registered.is_file(), "must reuse registered workflow path")
+        self.assertFalse(unregistered.exists(), "must not keep unregistered workflow file")
+        content = registered.read_text(encoding="utf-8")
+        self.assertIn("timeout-minutes: 39", content)
+        self.assertIn("--session-budget-s 2280", content)
+        self.assertIn("--upload-reserve-s 420", content)
+        self.assertIn("--trial-timeout-s 180", content)
+        self.assertIn("if: always()", content)
+        self.assertIn("frontier11-calc-repo/validator.py", content)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

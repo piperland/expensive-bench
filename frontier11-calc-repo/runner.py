@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,9 @@ from validator import (  # noqa: E402
 
 DEFAULT_PAIRS = 15
 DEFAULT_TRIAL_TIMEOUT_S = 180
+DEFAULT_SESSION_BUDGET_S = 2280  # 38 min inside 45-min job (reserves 7 min for validation + upload)
+DEFAULT_UPLOAD_RESERVE_S = 420
+DEFAULT_CLEANUP_GRACE_S = 5.0
 DEFAULT_CGROUP_PARENT = Path("/sys/fs/cgroup/frontier11")
 EXPECTED_REPO_TAR_SHA256 = "cae30af3c43682231e26730a1f99ff5158e34ee07c3cc1468886e1373c24c693"
 
@@ -549,32 +553,171 @@ def _update_checkpoint(
     return report
 
 
+def _read_cgroup_pids(child_cgroup: Path | None) -> list[int]:
+    if child_cgroup is None:
+        return []
+    procs_file = child_cgroup / "cgroup.procs"
+    try:
+        raw = procs_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return []
+    pids: list[int] = []
+    for tok in raw.splitlines():
+        tok = tok.strip()
+        if tok.isdigit():
+            pids.append(int(tok))
+    return sorted(pids)
+
+
+def _live_pgroup_pids(pgid: int) -> list[int]:
+    """Return non-zombie PIDs belonging to process group pgid (Linux /proc)."""
+    if pgid <= 0:
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        try:
+            os.killpg(pgid, 0)
+            return [pgid]
+        except (ProcessLookupError, PermissionError):
+            return []
+    live: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8")
+            rparen = stat.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat[rparen + 2 :].split()
+            state = fields[0]
+            pgrp = int(fields[2])
+            if pgrp == pgid and state not in ("Z", "X"):
+                live.append(pid)
+        except (OSError, IndexError, ValueError):
+            continue
+    return sorted(live)
+
+
+def _terminate_trial_group(
+    proc: subprocess.Popen[str],
+    child_cgroup: Path | None,
+    grace_s: float = DEFAULT_CLEANUP_GRACE_S,
+) -> dict[str, Any]:
+    """Kill ONLY this trial's own process group and child cgroup, then confirm empty."""
+    t_clean = time.monotonic()
+    methods: list[str] = []
+
+    # 1. Kill only this trial's dedicated session process group (start_new_session=True)
+    if proc.pid > 0:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            methods.append("process_group_sigkill")
+        except ProcessLookupError:
+            methods.append("process_group_already_exited")
+        except PermissionError:
+            methods.append("process_group_permission_denied")
+
+    # 2. If a verified trial child cgroup exists, use cgroup.kill and/or cgroup.procs SIGKILL
+    if child_cgroup is not None and child_cgroup.exists():
+        kill_file = child_cgroup / "cgroup.kill"
+        used_cgroup_kill = False
+        if kill_file.exists():
+            try:
+                kill_file.write_text("1\n", encoding="utf-8")
+                methods.append("cgroup_kill")
+                used_cgroup_kill = True
+            except OSError:
+                used_cgroup_kill = False
+        if not used_cgroup_kill:
+            for pid in _read_cgroup_pids(child_cgroup):
+                if pid == os.getpid():
+                    continue
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            methods.append("cgroup_procs_sigkill")
+
+    # 3. Poll until trial process, process group, and child cgroup are all confirmed empty
+    deadline = time.monotonic() + grace_s
+    remaining_pids = _read_cgroup_pids(child_cgroup)
+    pg_empty = False
+    while time.monotonic() < deadline:
+        leader_exited = proc.poll() is not None
+        if leader_exited and proc.pid > 0:
+            live_pg = _live_pgroup_pids(proc.pid)
+            pg_empty = len(live_pg) == 0
+        if leader_exited and pg_empty and not remaining_pids:
+            break
+        if remaining_pids:
+            for pid in remaining_pids:
+                if pid == os.getpid():
+                    continue
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        time.sleep(0.05)
+        remaining_pids = _read_cgroup_pids(child_cgroup)
+
+    cleanup_confirmed = pg_empty and (len(remaining_pids) == 0)
+    return {
+        "cleanup_confirmed": cleanup_confirmed,
+        "cleanup_method": "+".join(methods) if methods else "none",
+        "process_group_empty": pg_empty,
+        "remaining_pids": remaining_pids,
+        "cleanup_elapsed_ms": round((time.monotonic() - t_clean) * 1000.0, 3),
+    }
+
+
 def _run_in_cgroup(
     cmd: list[str],
     env: dict[str, str],
     child_cgroup: Path | None,
-    timeout_s: int,
-) -> tuple[int | None, bool, str, str, float]:
+    timeout_s: float,
+    cleanup_grace_s: float = DEFAULT_CLEANUP_GRACE_S,
+) -> tuple[int | None, bool, str, str, float, dict[str, Any]]:
     def _preexec() -> None:
         if child_cgroup is not None:
             (child_cgroup / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        preexec_fn=_preexec if child_cgroup is not None else None,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            preexec_fn=_preexec if child_cgroup is not None else None,
-            check=False,
-        )
-        return proc.returncode, False, proc.stdout, proc.stderr, (time.monotonic() - t0) * 1000.0
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        # Even on normal exit, confirm no stray grandchildren remain in this trial's cgroup/pgroup
+        stray_pids = _read_cgroup_pids(child_cgroup)
+        if stray_pids:
+            cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
+        else:
+            cleanup = {
+                "cleanup_confirmed": True,
+                "cleanup_method": "clean_exit",
+                "process_group_empty": True,
+                "remaining_pids": [],
+                "cleanup_elapsed_ms": 0.0,
+            }
+        return proc.returncode, False, stdout, stderr, wall_ms, cleanup
     except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return None, True, out, err, (time.monotonic() - t0) * 1000.0
+        cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
+        try:
+            stdout, stderr = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        return None, True, stdout, stderr, wall_ms, cleanup
 
 
 def _verify_ext4_debugfs(disk_path: Path) -> bool | None:
@@ -604,6 +747,8 @@ def run_session(
     kernel_path: Path | None = None,
     initramfs_path: Path | None = None,
     trial_timeout_s: int = DEFAULT_TRIAL_TIMEOUT_S,
+    session_budget_s: int | None = None,
+    upload_reserve_s: int = DEFAULT_UPLOAD_RESERVE_S,
     trial_executor: Callable[[dict[str, Any], Path, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute or checkpoint a paired Frontier XI session.
@@ -637,6 +782,11 @@ def run_session(
         "declared_trials": len(schedule),
         "resource_contract": {"vcpus": 1, "memory_mib": 256},
         "pinned_identities": pinned_identities,
+        "session_budget_s": session_budget_s,
+        "upload_reserve_s": upload_reserve_s,
+        "trial_timeout_s": trial_timeout_s,
+        "deadline_stop_reason": None,
+        "cleanup_hold_reason": None,
         "cgroup_parent_preflight": None,
         "trials": [_make_unattempted_trial(item) for item in schedule],
     }
@@ -656,7 +806,20 @@ def run_session(
             report = _update_checkpoint(output_dir, bundle, competitive=competitive)
             return bundle, report
 
+    deadline_monotonic = (time.monotonic() + float(session_budget_s)) if session_budget_s is not None else None
+    stopped_early_status: str | None = None
+
     for idx, item in enumerate(schedule):
+        if deadline_monotonic is not None:
+            remaining_s = deadline_monotonic - time.monotonic()
+            if remaining_s < float(trial_timeout_s):
+                bundle["deadline_stop_reason"] = (
+                    f"SESSION_BUDGET_RESERVE_REACHED: remaining_s={remaining_s:.1f}s < "
+                    f"trial_timeout_s={trial_timeout_s}s before {item['trial_id']} "
+                    f"(upload_reserve_s={upload_reserve_s}s preserved)"
+                )
+                stopped_early_status = "DEADLINE_RESERVE_STOP"
+                break
         tid = item["trial_id"]
         if trial_executor is not None:
             trial_record = trial_executor(item, output_dir, bundle)
@@ -714,7 +877,7 @@ def run_session(
                             str(fc_report_path),
                         ]
 
-                    rc, timed_out, stdout, stderr, wall_ms = _run_in_cgroup(
+                    rc, timed_out, stdout, stderr, wall_ms, cleanup_info = _run_in_cgroup(
                         cmd,
                         env,
                         child_dir if cg_ver["verified"] else None,
@@ -754,6 +917,7 @@ def run_session(
                             "runner_subprocess_wall_ms": round(wall_ms, 3),
                             "cgroup_verification": cg_ver,
                             "cgroup_counters": cg_counters,
+                            "cleanup": cleanup_info,
                             "raw_producer_json": raw_payload,
                             "stderr": stderr[-4000:],
                         },
@@ -772,12 +936,23 @@ def run_session(
                         competitive=competitive,
                         runner_post_trial_debugfs_verified=post_debugfs,
                     )
+                    trial_record["cleanup"] = cleanup_info
+                    if not cleanup_info.get("cleanup_confirmed"):
+                        bundle["cleanup_hold_reason"] = (
+                            f"TRIAL_CLEANUP_NOT_CONFIRMED: {tid} remaining_pids={cleanup_info.get('remaining_pids')}"
+                        )
+                        stopped_early_status = "INCOMPLETE_HOLD"
 
         bundle["trials"][idx] = trial_record
         _update_checkpoint(output_dir, bundle, competitive=competitive)
+        if stopped_early_status == "INCOMPLETE_HOLD":
+            break
 
     any_hold = any(t["status"] == "INCOMPLETE_HOLD" for t in bundle["trials"])
-    bundle["session_status"] = "INCOMPLETE_HOLD" if any_hold else "FINISHED"
+    if stopped_early_status is not None:
+        bundle["session_status"] = stopped_early_status
+    else:
+        bundle["session_status"] = "INCOMPLETE_HOLD" if any_hold else "FINISHED"
     bundle["session_finished_at_utc"] = utc_now_iso()
     report = _update_checkpoint(output_dir, bundle, competitive=competitive)
     return bundle, report
@@ -793,6 +968,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--competitive", action="store_true", help="Strict competitive mode (cgroup v2 required, no fallback).")
     parser.add_argument("--cgroup-parent", type=Path, default=DEFAULT_CGROUP_PARENT)
     parser.add_argument("--trial-timeout-s", type=int, default=DEFAULT_TRIAL_TIMEOUT_S)
+    parser.add_argument(
+        "--session-budget-s",
+        type=int,
+        default=DEFAULT_SESSION_BUDGET_S,
+        help="Total wall-clock budget for trial loop before stopping cleanly to reserve artifact upload time.",
+    )
+    parser.add_argument(
+        "--upload-reserve-s",
+        type=int,
+        default=DEFAULT_UPLOAD_RESERVE_S,
+        help="Reserved seconds recorded for final validation and artifact upload.",
+    )
     args = parser.parse_args(argv)
 
     from handoff import CFG, PERF, checked, unpack  # noqa: E402
@@ -840,7 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"missing Firecracker wrapper: {fc_script}")
 
     pinned = {
-        "expensive_commit": CFG["commit"],
+        "expensive_commit": CFG["engine_commit"],
         "firecracker_version": "v1.18.0",
         "kernel_sha256": sha256_file(kernel),
         "initramfs_sha256": sha256_file(initramfs),
@@ -861,8 +1048,10 @@ def main(argv: list[str] | None = None) -> int:
         kernel_path=kernel,
         initramfs_path=initramfs,
         trial_timeout_s=args.trial_timeout_s,
+        session_budget_s=args.session_budget_s,
+        upload_reserve_s=args.upload_reserve_s,
     )
-    if bundle.get("session_status") == "INCOMPLETE_HOLD":
+    if bundle.get("session_status") in ("INCOMPLETE_HOLD", "DEADLINE_RESERVE_STOP"):
         return 2
     return 0 if report["valid"] else 1
 
