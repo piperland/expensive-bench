@@ -27,8 +27,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from runner import (  # noqa: E402
+    _place_pid_in_cgroup,
     _run_in_cgroup,
     _terminate_trial_group,
+    preflight_child_placement,
     build_schedule,
     classify_termination,
     map_raw_producer_to_trial,
@@ -425,7 +427,7 @@ class TestFrontier11V2(unittest.TestCase):
                 f"open({str(pid_file)!r}, 'w').write(str(gc.pid)); "
                 "time.sleep(60)"
             )
-            rc, timed_out, _out, _err, _wall, cleanup = _run_in_cgroup(
+            rc, timed_out, _out, _err, _wall, cleanup, _placement = _run_in_cgroup(
                 [sys.executable, "-c", script],
                 {},
                 None,
@@ -526,6 +528,128 @@ class TestFrontier11V2(unittest.TestCase):
         self.assertIn("--trial-timeout-s 180", content)
         self.assertIn("if: always()", content)
         self.assertIn("frontier11-calc-repo/validator.py", content)
+
+    def test_19_direct_write_eacces_captures_exact_errno(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "trial_cg"
+            cg.mkdir()
+            (cg / "cgroup.procs").write_text("", encoding="utf-8")
+
+            def fail_eacces(self_path, *_args, **_kwargs):
+                if self_path.name == "cgroup.procs":
+                    raise PermissionError(_errno.EACCES, "Permission denied")
+                return 0
+
+            with mock.patch.object(Path, "write_text", fail_eacces):
+                res = _place_pid_in_cgroup(
+                    12345,
+                    cg,
+                    allow_sudo_fallback=False,
+                    verify_proc_cgroup=False,
+                )
+            self.assertFalse(res["placed"])
+            self.assertEqual(res["direct_errno"], _errno.EACCES)
+            self.assertEqual(res["direct_errno_name"], "EACCES")
+            self.assertEqual(res["final_errno"], _errno.EACCES)
+            self.assertIn("Permission denied", res["error_detail"])
+
+    def test_20_sync_pipe_blocks_exec_on_failed_placement(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "trial_cg"
+            cg.mkdir()
+            marker = Path(tmp) / "should_not_exist.txt"
+
+            fake_fail = {
+                "placed": False,
+                "method": "direct_write",
+                "direct_errno": _errno.EACCES,
+                "direct_errno_name": "EACCES",
+                "final_errno": _errno.EACCES,
+                "final_errno_name": "EACCES",
+                "error_detail": "direct write denied: EACCES",
+                "in_cgroup_procs": False,
+                "proc_cgroup_match": False,
+            }
+            with mock.patch("runner._place_pid_in_cgroup", return_value=fake_fail):
+                rc, timed_out, _out, _err, _wall, cleanup, placement = _run_in_cgroup(
+                    [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('RAN')"],
+                    {},
+                    cg,
+                    timeout_s=5.0,
+                    cleanup_grace_s=2.0,
+                )
+            self.assertFalse(marker.exists(), "trial command must NOT execute when placement fails")
+            self.assertFalse(placement["placed"])
+            self.assertEqual(placement["direct_errno"], _errno.EACCES)
+            self.assertFalse(timed_out)
+            self.assertTrue(cleanup["cleanup_confirmed"])
+
+    def test_21_preflight_placement_failure_serializes_startup_error(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "cg_parent"
+            parent.mkdir()
+            (parent / "cgroup.controllers").write_text("cpu io memory\n", encoding="utf-8")
+            (parent / "cgroup.subtree_control").write_text("cpu io memory\n", encoding="utf-8")
+            out_dir = Path(tmp) / "out"
+            dummy_disk = Path(tmp) / "agent.ext4"
+            dummy_disk.write_bytes(b"ext4")
+
+            fake_probe_fail = {
+                "verified": False,
+                "runner_uid": 1001,
+                "runner_gid": 1001,
+                "child_uid": None,
+                "child_gid": None,
+                "identity_match": False,
+                "placement": {
+                    "placed": False,
+                    "method": "direct_write",
+                    "direct_errno": _errno.EACCES,
+                    "direct_errno_name": "EACCES",
+                    "final_errno": _errno.EACCES,
+                    "final_errno_name": "EACCES",
+                    "error_detail": "direct write to cgroup.procs failed: [Errno 13] Permission denied",
+                    "in_cgroup_procs": False,
+                    "proc_cgroup_match": False,
+                },
+                "error_detail": "direct write to cgroup.procs failed: [Errno 13] Permission denied",
+            }
+            with mock.patch("runner.preflight_child_placement", return_value=fake_probe_fail):
+                bundle, _report = run_session(
+                    output_dir=out_dir,
+                    pairs=15,
+                    competitive=True,
+                    cgroup_parent=parent,
+                    pinned_identities=PINNED_IDENTITIES,
+                    agent_ext4=dummy_disk,
+                )
+
+            saved = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["session_status"], "INCOMPLETE_HOLD")
+            self.assertIsNotNone(saved["cgroup_parent_preflight"])
+            self.assertIsNotNone(saved["cgroup_placement_preflight"])
+            self.assertEqual(saved["startup_error"]["stage"], "cgroup_placement_preflight")
+            self.assertEqual(saved["startup_error"]["errno"], _errno.EACCES)
+            self.assertEqual(saved["startup_error"]["errno_name"], "EACCES")
+            self.assertEqual(saved["checkpoint_state"]["unattempted_trials"], 30)
+            self.assertTrue((out_dir / "placement-preflight.json").is_file())
+
+    def test_22_workflow_does_not_relax_host_cgroup_permissions(self) -> None:
+        wf = SCRIPT_DIR.parent / ".github" / "workflows" / "frontier-vii-c9398b3f-coding-agent-v3.yml"
+        content = wf.read_text(encoding="utf-8")
+        self.assertNotIn("chmod 777", content)
+        self.assertNotIn("chmod a+w /sys/fs/cgroup/cgroup.procs", content)
+        self.assertNotIn('chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/cgroup.procs', content)
+        self.assertIn("frontier11-c9398b3f-calc-repo-paired-v4-", content)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

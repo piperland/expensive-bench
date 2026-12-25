@@ -30,7 +30,7 @@ jobs:
           fi
           cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier11-kvm-probe
           timeout 15s /tmp/frontier11-kvm-probe | tee frontier11-evidence/kvm.json
-      - name: Validate offline harness and Frontier XI v3 regression suite
+      - name: Validate offline harness and Frontier XI v4 regression suite
         run: |
           set -euo pipefail
           python3 -m unittest discover -s frontier -p 'test_*.py' -v
@@ -105,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
-          name: frontier11-c9398b3f-calc-repo-paired-v3-${{ github.run_id }}
+          name: frontier11-c9398b3f-calc-repo-paired-v4-${{ github.run_id }}
           path: frontier11-evidence/
           if-no-files-found: error
           retention-days: 14

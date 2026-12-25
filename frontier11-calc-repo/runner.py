@@ -19,6 +19,7 @@ Corrective gates enforced:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -672,31 +673,217 @@ def _terminate_trial_group(
     }
 
 
+def _errno_info(exc: BaseException | None) -> tuple[int | None, str | None]:
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return int(exc.errno), errno.errorcode.get(int(exc.errno), f"ERRNO_{exc.errno}")
+    return None, None
+
+
+def _proc_cgroup_matches(pid: int, child_cgroup: Path) -> bool:
+    """Confirm /proc/<pid>/cgroup references child_cgroup's relative cgroup v2 path."""
+    cg_root = Path("/sys/fs/cgroup")
+    try:
+        rel = "/" + child_cgroup.resolve().relative_to(cg_root.resolve()).as_posix()
+    except ValueError:
+        # Non-standard mock cgroup path (offline unit tests)
+        rel = child_cgroup.name
+    try:
+        proc_cg = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in proc_cg.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            return parts[2] == rel or parts[2].endswith("/" + child_cgroup.name)
+    return False
+
+
+def _place_pid_in_cgroup(
+    child_pid: int,
+    child_cgroup: Path | None,
+    *,
+    allow_sudo_fallback: bool = True,
+    verify_proc_cgroup: bool = True,
+) -> dict[str, Any]:
+    """Place child_pid into child_cgroup without relaxing whole-host cgroup permissions.
+
+    Tries direct unprivileged write first; records exact errno if denied.
+    If EACCES/EPERM and allow_sudo_fallback is True, delegates ONLY this single PID
+    write via `sudo -n tee <child_cgroup>/cgroup.procs` (child remains unprivileged).
+    """
+    if child_cgroup is None:
+        return {
+            "placed": True,
+            "method": "no_cgroup",
+            "direct_errno": None,
+            "direct_errno_name": None,
+            "final_errno": None,
+            "final_errno_name": None,
+            "error_detail": None,
+            "in_cgroup_procs": False,
+            "proc_cgroup_match": False,
+        }
+
+    procs_file = child_cgroup / "cgroup.procs"
+    payload = f"{child_pid}\n"
+    direct_errno: int | None = None
+    direct_errno_name: str | None = None
+    final_errno: int | None = None
+    final_errno_name: str | None = None
+    error_detail: str | None = None
+    method = "direct_write"
+    wrote = False
+
+    try:
+        procs_file.write_text(payload, encoding="utf-8")
+        wrote = True
+    except OSError as exc:
+        direct_errno, direct_errno_name = _errno_info(exc)
+        final_errno, final_errno_name = direct_errno, direct_errno_name
+        error_detail = f"direct write to {procs_file} failed: {exc}"
+        if (
+            allow_sudo_fallback
+            and direct_errno in (errno.EACCES, errno.EPERM)
+            and shutil.which("sudo")
+        ):
+            method = "sudo_n_tee_pid"
+            res = subprocess.run(
+                ["sudo", "-n", "tee", str(procs_file)],
+                input=payload,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                wrote = True
+                final_errno = None
+                final_errno_name = None
+                error_detail = None
+            else:
+                error_detail = (
+                    f"{error_detail}; sudo -n tee fallback rc={res.returncode} "
+                    f"stderr={res.stderr.strip()}"
+                )
+
+    in_procs = child_pid in _read_cgroup_pids(child_cgroup)
+    proc_match = _proc_cgroup_matches(child_pid, child_cgroup) if (wrote and verify_proc_cgroup) else wrote
+    placed = bool(wrote and in_procs and proc_match)
+    if wrote and not placed and error_detail is None:
+        error_detail = f"membership verification failed (in_cgroup_procs={in_procs}, proc_cgroup_match={proc_match})"
+
+    return {
+        "placed": placed,
+        "method": method,
+        "direct_errno": direct_errno,
+        "direct_errno_name": direct_errno_name,
+        "final_errno": final_errno,
+        "final_errno_name": final_errno_name,
+        "error_detail": error_detail,
+        "in_cgroup_procs": in_procs,
+        "proc_cgroup_match": proc_match,
+    }
+
+
 def _run_in_cgroup(
     cmd: list[str],
     env: dict[str, str],
     child_cgroup: Path | None,
     timeout_s: float,
     cleanup_grace_s: float = DEFAULT_CLEANUP_GRACE_S,
-) -> tuple[int | None, bool, str, str, float, dict[str, Any]]:
-    def _preexec() -> None:
-        if child_cgroup is not None:
-            (child_cgroup / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    allow_sudo_placement: bool = True,
+    verify_proc_cgroup: bool = True,
+) -> tuple[int | None, bool, str, str, float, dict[str, Any], dict[str, Any]]:
+    """Run cmd as the same unprivileged runner identity inside child_cgroup via sync-pipe gate.
+
+    Guarantees ZERO bytes of cmd execute until child PID membership in child_cgroup
+    is confirmed (or fails cleanly returning placement error with exact errno).
+    """
+    gate_r, gate_w = os.pipe()
+    gate_code = (
+        "import os, sys; "
+        "fd = int(sys.argv[1]); "
+        "data = os.read(fd, 1); "
+        "os.close(fd); "
+        "os._exit(125) if data != b'G' else None; "
+        "os.execvpe(sys.argv[2], sys.argv[2:], os.environ)"
+    )
+    wrapper_cmd = [sys.executable, "-c", gate_code, str(gate_r), *cmd]
 
     t0 = time.monotonic()
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-        preexec_fn=_preexec if child_cgroup is not None else None,
+    try:
+        proc = subprocess.Popen(
+            wrapper_cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            pass_fds=(gate_r,),
+        )
+    except OSError as exc:
+        os.close(gate_r)
+        os.close(gate_w)
+        err_no, err_name = _errno_info(exc)
+        return (
+            None,
+            False,
+            "",
+            str(exc),
+            (time.monotonic() - t0) * 1000.0,
+            {
+                "cleanup_confirmed": True,
+                "cleanup_method": "spawn_failed",
+                "process_group_empty": True,
+                "remaining_pids": [],
+                "cleanup_elapsed_ms": 0.0,
+            },
+            {
+                "placed": False,
+                "method": "popen_failed",
+                "direct_errno": err_no,
+                "direct_errno_name": err_name,
+                "final_errno": err_no,
+                "final_errno_name": err_name,
+                "error_detail": f"Popen failed: {exc}",
+                "in_cgroup_procs": False,
+                "proc_cgroup_match": False,
+            },
+        )
+    finally:
+        try:
+            os.close(gate_r)
+        except OSError:
+            pass
+
+    # Place paused child into trial cgroup BEFORE releasing gate to exec cmd
+    placement = _place_pid_in_cgroup(
+        proc.pid,
+        child_cgroup,
+        allow_sudo_fallback=allow_sudo_placement,
+        verify_proc_cgroup=verify_proc_cgroup,
     )
+    if not placement["placed"]:
+        try:
+            os.close(gate_w)
+        except OSError:
+            pass
+        cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
+        try:
+            stdout, stderr = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        return None, False, stdout, stderr, wall_ms, cleanup, placement
+
+    # Release child to exec trial command inside confirmed cgroup
+    try:
+        os.write(gate_w, b"G")
+    finally:
+        os.close(gate_w)
+
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
         wall_ms = (time.monotonic() - t0) * 1000.0
-        # Even on normal exit, confirm no stray grandchildren remain in this trial's cgroup/pgroup
         stray_pids = _read_cgroup_pids(child_cgroup)
         if stray_pids:
             cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
@@ -708,7 +895,7 @@ def _run_in_cgroup(
                 "remaining_pids": [],
                 "cleanup_elapsed_ms": 0.0,
             }
-        return proc.returncode, False, stdout, stderr, wall_ms, cleanup
+        return proc.returncode, False, stdout, stderr, wall_ms, cleanup, placement
     except subprocess.TimeoutExpired as exc:
         cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
         try:
@@ -717,8 +904,93 @@ def _run_in_cgroup(
             stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         wall_ms = (time.monotonic() - t0) * 1000.0
-        return None, True, stdout, stderr, wall_ms, cleanup
+        return None, True, stdout, stderr, wall_ms, cleanup, placement
 
+
+def preflight_child_placement(
+    parent_dir: Path,
+    *,
+    allow_sudo_placement: bool = True,
+    verify_proc_cgroup: bool = True,
+) -> dict[str, Any]:
+    """Spawn a harmless probe child under the exact runner identity inside a trial cgroup."""
+    probe_name = "_preflight_placement_probe"
+    cg_ver = prepare_trial_cgroup(parent_dir, probe_name)
+    probe_dir = Path(cg_ver["child_path"])
+    runner_uid = os.getuid()
+    runner_gid = os.getgid()
+
+    if not cg_ver["verified"]:
+        return {
+            "verified": False,
+            "runner_uid": runner_uid,
+            "runner_gid": runner_gid,
+            "child_uid": None,
+            "child_gid": None,
+            "cgroup_verification": cg_ver,
+            "placement": None,
+            "cleanup": None,
+            "error_detail": f"probe cgroup not verified: missing={cg_ver['missing_controllers']}",
+        }
+
+    probe_cmd = [
+        sys.executable,
+        "-c",
+        "import json, os; print(json.dumps({'uid': os.getuid(), 'gid': os.getgid()}))",
+    ]
+    rc, timed_out, stdout, stderr, wall_ms, cleanup, placement = _run_in_cgroup(
+        probe_cmd,
+        os.environ.copy(),
+        probe_dir,
+        timeout_s=10.0,
+        cleanup_grace_s=2.0,
+        allow_sudo_placement=allow_sudo_placement,
+        verify_proc_cgroup=verify_proc_cgroup,
+    )
+    try:
+        probe_dir.rmdir()
+    except OSError:
+        pass
+
+    child_uid: int | None = None
+    child_gid: int | None = None
+    if rc == 0 and stdout.strip():
+        try:
+            info = json.loads(stdout.strip().splitlines()[-1])
+            child_uid = info.get("uid")
+            child_gid = info.get("gid")
+        except json.JSONDecodeError:
+            pass
+
+    identity_ok = (child_uid == runner_uid) and (child_gid == runner_gid)
+    verified = bool(
+        placement.get("placed")
+        and rc == 0
+        and not timed_out
+        and identity_ok
+        and cleanup.get("cleanup_confirmed")
+    )
+    error_detail = placement.get("error_detail")
+    if not verified and error_detail is None:
+        error_detail = (
+            f"probe failed rc={rc} timed_out={timed_out} identity_ok={identity_ok} "
+            f"cleanup_confirmed={cleanup.get('cleanup_confirmed')} stderr={stderr.strip()}"
+        )
+    return {
+        "verified": verified,
+        "runner_uid": runner_uid,
+        "runner_gid": runner_gid,
+        "child_uid": child_uid,
+        "child_gid": child_gid,
+        "identity_match": identity_ok,
+        "exit_code": rc,
+        "timed_out": timed_out,
+        "elapsed_ms": round(wall_ms, 3),
+        "cgroup_verification": cg_ver,
+        "placement": placement,
+        "cleanup": cleanup,
+        "error_detail": error_detail,
+    }
 
 def _verify_ext4_debugfs(disk_path: Path) -> bool | None:
     debugfs = shutil.which("debugfs")
@@ -787,7 +1059,9 @@ def run_session(
         "trial_timeout_s": trial_timeout_s,
         "deadline_stop_reason": None,
         "cleanup_hold_reason": None,
+        "startup_error": None,
         "cgroup_parent_preflight": None,
+        "cgroup_placement_preflight": None,
         "trials": [_make_unattempted_trial(item) for item in schedule],
     }
 
@@ -803,6 +1077,36 @@ def run_session(
                 "CGROUP_V2_PARENT_UNVERIFIED: missing controllers "
                 + ",".join(parent_preflight["missing_controllers"])
             )
+            bundle["startup_error"] = {
+                "stage": "cgroup_parent_preflight",
+                "trial_id": None,
+                "errno": None,
+                "errno_name": None,
+                "message": bundle["preflight_hold_reason"],
+            }
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            return bundle, report
+
+        placement_preflight = preflight_child_placement(cgroup_parent)
+        bundle["cgroup_placement_preflight"] = placement_preflight
+        atomic_write_json(output_dir / "placement-preflight.json", placement_preflight)
+        _update_checkpoint(output_dir, bundle, competitive=competitive)
+        if competitive and not placement_preflight["verified"]:
+            pl = placement_preflight.get("placement") or {}
+            bundle["session_status"] = "INCOMPLETE_HOLD"
+            bundle["preflight_hold_reason"] = (
+                "CGROUP_V2_CHILD_PLACEMENT_FAILED: "
+                + str(placement_preflight.get("error_detail"))
+            )
+            bundle["startup_error"] = {
+                "stage": "cgroup_placement_preflight",
+                "trial_id": None,
+                "errno": pl.get("final_errno") or pl.get("direct_errno"),
+                "errno_name": pl.get("final_errno_name") or pl.get("direct_errno_name"),
+                "direct_errno": pl.get("direct_errno"),
+                "direct_errno_name": pl.get("direct_errno_name"),
+                "message": placement_preflight.get("error_detail"),
+            }
             report = _update_checkpoint(output_dir, bundle, competitive=competitive)
             return bundle, report
 
@@ -877,12 +1181,34 @@ def run_session(
                             str(fc_report_path),
                         ]
 
-                    rc, timed_out, stdout, stderr, wall_ms, cleanup_info = _run_in_cgroup(
-                        cmd,
-                        env,
-                        child_dir if cg_ver["verified"] else None,
-                        trial_timeout_s,
-                    )
+                    try:
+                        rc, timed_out, stdout, stderr, wall_ms, cleanup_info, placement_info = _run_in_cgroup(
+                            cmd,
+                            env,
+                            child_dir if cg_ver["verified"] else None,
+                            trial_timeout_s,
+                        )
+                    except Exception as exc:
+                        err_no, err_name = _errno_info(exc)
+                        rc, timed_out, stdout, stderr, wall_ms = None, False, "", str(exc), 0.0
+                        cleanup_info = {
+                            "cleanup_confirmed": False,
+                            "cleanup_method": "exception",
+                            "process_group_empty": False,
+                            "remaining_pids": [],
+                            "cleanup_elapsed_ms": 0.0,
+                        }
+                        placement_info = {
+                            "placed": False,
+                            "method": "exception",
+                            "direct_errno": err_no,
+                            "direct_errno_name": err_name,
+                            "final_errno": err_no,
+                            "final_errno_name": err_name,
+                            "error_detail": f"{type(exc).__name__}: {exc}",
+                            "in_cgroup_procs": False,
+                            "proc_cgroup_match": False,
+                        }
                     cg_counters = read_cgroup_v2_counters(child_dir, cg_ver)
                     try:
                         child_dir.rmdir()
@@ -918,6 +1244,7 @@ def run_session(
                             "cgroup_verification": cg_ver,
                             "cgroup_counters": cg_counters,
                             "cleanup": cleanup_info,
+                            "placement": placement_info,
                             "raw_producer_json": raw_payload,
                             "stderr": stderr[-4000:],
                         },
@@ -937,7 +1264,23 @@ def run_session(
                         runner_post_trial_debugfs_verified=post_debugfs,
                     )
                     trial_record["cleanup"] = cleanup_info
-                    if not cleanup_info.get("cleanup_confirmed"):
+                    trial_record["placement"] = placement_info
+                    if not placement_info.get("placed"):
+                        trial_record["status"] = "INCOMPLETE_HOLD"
+                        trial_record["failure_reason"] = (
+                            f"CGROUP_PLACEMENT_FAILED: {placement_info.get('error_detail')}"
+                        )
+                        bundle["startup_error"] = {
+                            "stage": "trial_launch",
+                            "trial_id": tid,
+                            "errno": placement_info.get("final_errno") or placement_info.get("direct_errno"),
+                            "errno_name": placement_info.get("final_errno_name") or placement_info.get("direct_errno_name"),
+                            "direct_errno": placement_info.get("direct_errno"),
+                            "direct_errno_name": placement_info.get("direct_errno_name"),
+                            "message": placement_info.get("error_detail"),
+                        }
+                        stopped_early_status = "INCOMPLETE_HOLD"
+                    elif not cleanup_info.get("cleanup_confirmed"):
                         bundle["cleanup_hold_reason"] = (
                             f"TRIAL_CLEANUP_NOT_CONFIRMED: {tid} remaining_pids={cleanup_info.get('remaining_pids')}"
                         )
