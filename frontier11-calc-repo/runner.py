@@ -56,6 +56,8 @@ DEFAULT_TRIAL_TIMEOUT_S = 180
 DEFAULT_SESSION_BUDGET_S = 2280  # 38 min inside 45-min job (reserves 7 min for validation + upload)
 DEFAULT_UPLOAD_RESERVE_S = 420
 DEFAULT_CLEANUP_GRACE_S = 5.0
+DEFAULT_PLACEMENT_TIMEOUT_S = 5.0
+DEFAULT_PREFLIGHT_TIMEOUT_S = 10.0
 DEFAULT_CGROUP_PARENT = Path("/sys/fs/cgroup/frontier11")
 EXPECTED_REPO_TAR_SHA256 = "cae30af3c43682231e26730a1f99ff5158e34ee07c3cc1468886e1373c24c693"
 
@@ -511,6 +513,7 @@ def _make_unattempted_trial(item: dict[str, Any]) -> dict[str, Any]:
     return {
         **item,
         "status": "UNATTEMPTED",
+        "trial_execution_state": "UNATTEMPTED",
         "failure_reason": None,
         "recorded_at_utc": None,
         "exit_code": None,
@@ -543,6 +546,8 @@ def _update_checkpoint(
         "completed_trials": counts.get("COMPLETED", 0),
         "unattempted_trials": counts.get("UNATTEMPTED", 0),
         "incomplete_hold_trials": counts.get("INCOMPLETE_HOLD", 0),
+        "startup_failed_trials": sum(1 for t in trials if t.get("trial_execution_state") == "STARTUP_FAILED"),
+        "executed_trials": sum(1 for t in trials if t.get("trial_execution_state") == "EXECUTED"),
         "failed_or_other_trials": sum(
             v for k, v in counts.items() if k not in ("COMPLETED", "UNATTEMPTED", "INCOMPLETE_HOLD")
         ),
@@ -554,51 +559,74 @@ def _update_checkpoint(
     return report
 
 
-def _read_cgroup_pids(child_cgroup: Path | None) -> list[int]:
+def _read_cgroup_pids_strict(child_cgroup: Path | None) -> tuple[list[int] | None, str | None]:
+    """Read PIDs from cgroup.procs; NEVER treat a read error as an empty group."""
     if child_cgroup is None:
-        return []
+        return [], None
     procs_file = child_cgroup / "cgroup.procs"
     try:
         raw = procs_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        return []
+    except OSError as exc:
+        err_no, err_name = _errno_info(exc)
+        return None, f"cgroup.procs read error ({err_name or err_no}): {exc}"
     pids: list[int] = []
     for tok in raw.splitlines():
         tok = tok.strip()
-        if tok.isdigit():
-            pids.append(int(tok))
-    return sorted(pids)
+        if not tok:
+            continue
+        if not tok.isdigit():
+            return None, f"cgroup.procs malformed token: {tok!r}"
+        pids.append(int(tok))
+    return sorted(pids), None
 
 
-def _live_pgroup_pids(pgid: int) -> list[int]:
-    """Return non-zombie PIDs belonging to process group pgid (Linux /proc)."""
+def _read_cgroup_pids(child_cgroup: Path | None) -> list[int]:
+    pids, _err = _read_cgroup_pids_strict(child_cgroup)
+    return pids if pids is not None else []
+
+
+def _live_pgroup_pids_strict(pgid: int) -> tuple[list[int] | None, str | None]:
+    """Return non-zombie PIDs in pgid; NEVER treat /proc read failure as empty."""
     if pgid <= 0:
-        return []
+        return [], None
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        try:
-            os.killpg(pgid, 0)
-            return [pgid]
-        except (ProcessLookupError, PermissionError):
-            return []
+        return None, "/proc directory unavailable"
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as exc:
+        err_no, err_name = _errno_info(exc)
+        return None, f"/proc enumeration failed ({err_name or err_no}): {exc}"
     live: list[int] = []
-    for entry in proc_root.iterdir():
+    for entry in entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         try:
             stat = (entry / "stat").read_text(encoding="utf-8")
-            rparen = stat.rfind(")")
-            if rparen == -1:
-                continue
-            fields = stat[rparen + 2 :].split()
-            state = fields[0]
-            pgrp = int(fields[2])
-            if pgrp == pgid and state not in ("Z", "X"):
-                live.append(pid)
-        except (OSError, IndexError, ValueError):
+        except FileNotFoundError:
             continue
-    return sorted(live)
+        except OSError:
+            continue
+        rparen = stat.rfind(")")
+        if rparen == -1:
+            continue
+        fields = stat[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if pgrp == pgid and state not in ("Z", "X"):
+            live.append(pid)
+    return sorted(live), None
+
+
+def _live_pgroup_pids(pgid: int) -> list[int]:
+    pids, _err = _live_pgroup_pids_strict(pgid)
+    return pids if pids is not None else []
 
 
 def _terminate_trial_group(
@@ -606,11 +634,10 @@ def _terminate_trial_group(
     child_cgroup: Path | None,
     grace_s: float = DEFAULT_CLEANUP_GRACE_S,
 ) -> dict[str, Any]:
-    """Kill ONLY this trial's own process group and child cgroup, then confirm empty."""
+    """Kill ONLY this trial's own process group and child cgroup; fail closed on read error."""
     t_clean = time.monotonic()
     methods: list[str] = []
 
-    # 1. Kill only this trial's dedicated session process group (start_new_session=True)
     if proc.pid > 0:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -620,7 +647,6 @@ def _terminate_trial_group(
         except PermissionError:
             methods.append("process_group_permission_denied")
 
-    # 2. If a verified trial child cgroup exists, use cgroup.kill and/or cgroup.procs SIGKILL
     if child_cgroup is not None and child_cgroup.exists():
         kill_file = child_cgroup / "cgroup.kill"
         used_cgroup_kill = False
@@ -632,25 +658,27 @@ def _terminate_trial_group(
             except OSError:
                 used_cgroup_kill = False
         if not used_cgroup_kill:
-            for pid in _read_cgroup_pids(child_cgroup):
-                if pid == os.getpid():
-                    continue
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            init_pids, _init_err = _read_cgroup_pids_strict(child_cgroup)
+            if init_pids is not None:
+                for pid in init_pids:
+                    if pid == os.getpid():
+                        continue
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
             methods.append("cgroup_procs_sigkill")
 
-    # 3. Poll until trial process, process group, and child cgroup are all confirmed empty
     deadline = time.monotonic() + grace_s
-    remaining_pids = _read_cgroup_pids(child_cgroup)
+    remaining_pids, cgroup_read_error = _read_cgroup_pids_strict(child_cgroup)
     pg_empty = False
+    pg_read_error: str | None = None
     while time.monotonic() < deadline:
         leader_exited = proc.poll() is not None
         if leader_exited and proc.pid > 0:
-            live_pg = _live_pgroup_pids(proc.pid)
-            pg_empty = len(live_pg) == 0
-        if leader_exited and pg_empty and not remaining_pids:
+            live_pg, pg_read_error = _live_pgroup_pids_strict(proc.pid)
+            pg_empty = (live_pg is not None) and (len(live_pg) == 0)
+        if leader_exited and pg_empty and remaining_pids is not None and len(remaining_pids) == 0:
             break
         if remaining_pids:
             for pid in remaining_pids:
@@ -661,14 +689,21 @@ def _terminate_trial_group(
                 except (ProcessLookupError, PermissionError):
                     pass
         time.sleep(0.05)
-        remaining_pids = _read_cgroup_pids(child_cgroup)
+        remaining_pids, cgroup_read_error = _read_cgroup_pids_strict(child_cgroup)
 
-    cleanup_confirmed = pg_empty and (len(remaining_pids) == 0)
+    cleanup_confirmed = (
+        pg_empty
+        and pg_read_error is None
+        and cgroup_read_error is None
+        and remaining_pids is not None
+        and len(remaining_pids) == 0
+    )
     return {
         "cleanup_confirmed": cleanup_confirmed,
         "cleanup_method": "+".join(methods) if methods else "none",
         "process_group_empty": pg_empty,
         "remaining_pids": remaining_pids,
+        "cgroup_read_error": cgroup_read_error or pg_read_error,
         "cleanup_elapsed_ms": round((time.monotonic() - t_clean) * 1000.0, 3),
     }
 
@@ -680,13 +715,12 @@ def _errno_info(exc: BaseException | None) -> tuple[int | None, str | None]:
 
 
 def _proc_cgroup_matches(pid: int, child_cgroup: Path) -> bool:
-    """Confirm /proc/<pid>/cgroup references child_cgroup's relative cgroup v2 path."""
+    """Require EXACT cgroup v2 path equality in /proc/<pid>/cgroup (no suffix match)."""
     cg_root = Path("/sys/fs/cgroup")
     try:
         rel = "/" + child_cgroup.resolve().relative_to(cg_root.resolve()).as_posix()
     except ValueError:
-        # Non-standard mock cgroup path (offline unit tests)
-        rel = child_cgroup.name
+        return False
     try:
         proc_cg = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
     except OSError:
@@ -694,9 +728,8 @@ def _proc_cgroup_matches(pid: int, child_cgroup: Path) -> bool:
     for line in proc_cg.splitlines():
         parts = line.split(":", 2)
         if len(parts) == 3 and parts[0] == "0":
-            return parts[2] == rel or parts[2].endswith("/" + child_cgroup.name)
+            return parts[2] == rel
     return False
-
 
 def _place_pid_in_cgroup(
     child_pid: int,
@@ -704,6 +737,7 @@ def _place_pid_in_cgroup(
     *,
     allow_sudo_fallback: bool = True,
     verify_proc_cgroup: bool = True,
+    placement_timeout_s: float = DEFAULT_PLACEMENT_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Place child_pid into child_cgroup without relaxing whole-host cgroup permissions.
 
@@ -747,25 +781,33 @@ def _place_pid_in_cgroup(
             and shutil.which("sudo")
         ):
             method = "sudo_n_tee_pid"
-            res = subprocess.run(
-                ["sudo", "-n", "tee", str(procs_file)],
-                input=payload,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0:
+            try:
+                res = subprocess.run(
+                    ["sudo", "-n", "tee", str(procs_file)],
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=placement_timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as texc:
+                error_detail = f"{error_detail}; sudo -n tee timed out after {placement_timeout_s}s: {texc}"
+                res = None
+            if res is not None and res.returncode == 0:
                 wrote = True
                 final_errno = None
                 final_errno_name = None
                 error_detail = None
-            else:
+            elif res is not None:
                 error_detail = (
                     f"{error_detail}; sudo -n tee fallback rc={res.returncode} "
                     f"stderr={res.stderr.strip()}"
                 )
 
-    in_procs = child_pid in _read_cgroup_pids(child_cgroup)
+    pids_now, pids_err = _read_cgroup_pids_strict(child_cgroup)
+    in_procs = (pids_now is not None) and (child_pid in pids_now)
+    if pids_err is not None and error_detail is None:
+        error_detail = pids_err
     proc_match = _proc_cgroup_matches(child_pid, child_cgroup) if (wrote and verify_proc_cgroup) else wrote
     placed = bool(wrote and in_procs and proc_match)
     if wrote and not placed and error_detail is None:
@@ -792,6 +834,7 @@ def _run_in_cgroup(
     cleanup_grace_s: float = DEFAULT_CLEANUP_GRACE_S,
     allow_sudo_placement: bool = True,
     verify_proc_cgroup: bool = True,
+    placement_timeout_s: float = DEFAULT_PLACEMENT_TIMEOUT_S,
 ) -> tuple[int | None, bool, str, str, float, dict[str, Any], dict[str, Any]]:
     """Run cmd as the same unprivileged runner identity inside child_cgroup via sync-pipe gate.
 
@@ -835,6 +878,7 @@ def _run_in_cgroup(
                 "cleanup_method": "spawn_failed",
                 "process_group_empty": True,
                 "remaining_pids": [],
+                "cgroup_read_error": None,
                 "cleanup_elapsed_ms": 0.0,
             },
             {
@@ -856,12 +900,15 @@ def _run_in_cgroup(
             pass
 
     # Place paused child into trial cgroup BEFORE releasing gate to exec cmd
+    t_place = time.monotonic()
     placement = _place_pid_in_cgroup(
         proc.pid,
         child_cgroup,
         allow_sudo_fallback=allow_sudo_placement,
         verify_proc_cgroup=verify_proc_cgroup,
+        placement_timeout_s=placement_timeout_s,
     )
+    placement["placement_elapsed_ms"] = round((time.monotonic() - t_place) * 1000.0, 3)
     if not placement["placed"]:
         try:
             os.close(gate_w)
@@ -884,8 +931,17 @@ def _run_in_cgroup(
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
         wall_ms = (time.monotonic() - t0) * 1000.0
-        stray_pids = _read_cgroup_pids(child_cgroup)
-        if stray_pids:
+        stray_pids, stray_err = _read_cgroup_pids_strict(child_cgroup)
+        if stray_err is not None:
+            cleanup = {
+                "cleanup_confirmed": False,
+                "cleanup_method": "read_error_fail_closed",
+                "process_group_empty": False,
+                "remaining_pids": None,
+                "cgroup_read_error": stray_err,
+                "cleanup_elapsed_ms": 0.0,
+            }
+        elif stray_pids:
             cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
         else:
             cleanup = {
@@ -893,6 +949,7 @@ def _run_in_cgroup(
                 "cleanup_method": "clean_exit",
                 "process_group_empty": True,
                 "remaining_pids": [],
+                "cgroup_read_error": None,
                 "cleanup_elapsed_ms": 0.0,
             }
         return proc.returncode, False, stdout, stderr, wall_ms, cleanup, placement
@@ -912,6 +969,8 @@ def preflight_child_placement(
     *,
     allow_sudo_placement: bool = True,
     verify_proc_cgroup: bool = True,
+    timeout_s: float = DEFAULT_PREFLIGHT_TIMEOUT_S,
+    placement_timeout_s: float = DEFAULT_PLACEMENT_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Spawn a harmless probe child under the exact runner identity inside a trial cgroup."""
     probe_name = "_preflight_placement_probe"
@@ -942,10 +1001,11 @@ def preflight_child_placement(
         probe_cmd,
         os.environ.copy(),
         probe_dir,
-        timeout_s=10.0,
+        timeout_s=timeout_s,
         cleanup_grace_s=2.0,
         allow_sudo_placement=allow_sudo_placement,
         verify_proc_cgroup=verify_proc_cgroup,
+        placement_timeout_s=placement_timeout_s,
     )
     try:
         probe_dir.rmdir()
@@ -1265,7 +1325,15 @@ def run_session(
                     )
                     trial_record["cleanup"] = cleanup_info
                     trial_record["placement"] = placement_info
+                    place_ms = float(placement_info.get("placement_elapsed_ms") or 0.0)
+                    clean_ms = float(cleanup_info.get("cleanup_elapsed_ms") or 0.0)
+                    trial_record.setdefault("timing", {})
+                    if isinstance(trial_record["timing"], dict):
+                        trial_record["timing"]["runner_placement_ms"] = round(place_ms, 3)
+                        trial_record["timing"]["runner_cleanup_ms"] = round(clean_ms, 3)
+                        trial_record["timing"]["runner_startup_overhead_ms"] = round(disk_clone_ms + place_ms, 3)
                     if not placement_info.get("placed"):
+                        trial_record["trial_execution_state"] = "STARTUP_FAILED"
                         trial_record["status"] = "INCOMPLETE_HOLD"
                         trial_record["failure_reason"] = (
                             f"CGROUP_PLACEMENT_FAILED: {placement_info.get('error_detail')}"
@@ -1281,10 +1349,14 @@ def run_session(
                         }
                         stopped_early_status = "INCOMPLETE_HOLD"
                     elif not cleanup_info.get("cleanup_confirmed"):
+                        trial_record["trial_execution_state"] = "EXECUTED"
                         bundle["cleanup_hold_reason"] = (
-                            f"TRIAL_CLEANUP_NOT_CONFIRMED: {tid} remaining_pids={cleanup_info.get('remaining_pids')}"
+                            f"TRIAL_CLEANUP_NOT_CONFIRMED: {tid} remaining_pids={cleanup_info.get('remaining_pids')} "
+                            f"read_error={cleanup_info.get('cgroup_read_error')}"
                         )
                         stopped_early_status = "INCOMPLETE_HOLD"
+                    else:
+                        trial_record["trial_execution_state"] = "EXECUTED"
 
         bundle["trials"][idx] = trial_record
         _update_checkpoint(output_dir, bundle, competitive=competitive)

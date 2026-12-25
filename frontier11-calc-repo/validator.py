@@ -326,6 +326,45 @@ def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str]) -
         errors.append(f"{tid}: missing or unverified host_disk_persistence_verification")
 
 
+def _validate_placement_and_cleanup(
+    trial: dict[str, Any],
+    tid: str,
+    errors: list[str],
+    competitive: bool,
+) -> None:
+    if not competitive:
+        return
+    pl = trial.get("placement")
+    if not isinstance(pl, dict):
+        errors.append(f"{tid}: competitive COMPLETED trial missing placement receipt")
+    else:
+        if pl.get("placed") is not True:
+            errors.append(f"{tid}: placement.placed must be True, got {pl.get('placed')!r}")
+        if pl.get("in_cgroup_procs") is not True:
+            errors.append(f"{tid}: placement.in_cgroup_procs must be True, got {pl.get('in_cgroup_procs')!r}")
+        if pl.get("proc_cgroup_match") is not True:
+            errors.append(f"{tid}: placement.proc_cgroup_match must be True, got {pl.get('proc_cgroup_match')!r}")
+        if pl.get("method") in (None, "", "no_cgroup", "popen_failed", "exception"):
+            errors.append(f"{tid}: placement.method invalid for competitive trial: {pl.get('method')!r}")
+        if pl.get("final_errno") is not None:
+            errors.append(f"{tid}: placement.final_errno must be null on COMPLETED trial, got {pl.get('final_errno')!r}")
+
+    cl = trial.get("cleanup")
+    if not isinstance(cl, dict):
+        errors.append(f"{tid}: competitive COMPLETED trial missing cleanup receipt")
+    else:
+        if cl.get("cleanup_confirmed") is not True:
+            errors.append(f"{tid}: cleanup.cleanup_confirmed must be True, got {cl.get('cleanup_confirmed')!r}")
+        if cl.get("process_group_empty") is not True:
+            errors.append(f"{tid}: cleanup.process_group_empty must be True, got {cl.get('process_group_empty')!r}")
+        if cl.get("remaining_pids") != []:
+            errors.append(f"{tid}: cleanup.remaining_pids must be [] (never null or non-empty), got {cl.get('remaining_pids')!r}")
+        if cl.get("cgroup_read_error") is not None:
+            errors.append(f"{tid}: cleanup.cgroup_read_error must be null, got {cl.get('cgroup_read_error')!r}")
+        if not cl.get("cleanup_method"):
+            errors.append(f"{tid}: cleanup.cleanup_method must be non-empty")
+
+
 def _validate_signal_classification(trial: dict[str, Any], tid: str, errors: list[str]) -> None:
     status = trial.get("status")
     rc = trial.get("exit_code")
@@ -434,6 +473,7 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
 
         if status == "COMPLETED":
             _validate_cgroup_and_accounting(trial, tid, errors, competitive=competitive)
+            _validate_placement_and_cleanup(trial, tid, errors, competitive=competitive)
             _validate_timing(trial, tid, errors)
             _validate_verification(trial, tid, errors)
         elif status == "INCOMPLETE_HOLD":

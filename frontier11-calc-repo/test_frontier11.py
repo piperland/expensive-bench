@@ -28,6 +28,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from runner import (  # noqa: E402
     _place_pid_in_cgroup,
+    _proc_cgroup_matches,
+    _read_cgroup_pids_strict,
     _run_in_cgroup,
     _terminate_trial_group,
     preflight_child_placement,
@@ -149,6 +151,27 @@ def make_valid_bundle(pairs: int = 15) -> dict:
             competitive=True,
             runner_post_trial_debugfs_verified=True if item["engine"] == "firecracker" else None,
         )
+        trial["trial_execution_state"] = "EXECUTED"
+        trial["placement"] = {
+            "placed": True,
+            "method": "direct_write",
+            "direct_errno": None,
+            "direct_errno_name": None,
+            "final_errno": None,
+            "final_errno_name": None,
+            "error_detail": None,
+            "in_cgroup_procs": True,
+            "proc_cgroup_match": True,
+            "placement_elapsed_ms": 1.2,
+        }
+        trial["cleanup"] = {
+            "cleanup_confirmed": True,
+            "cleanup_method": "clean_exit",
+            "process_group_empty": True,
+            "remaining_pids": [],
+            "cgroup_read_error": None,
+            "cleanup_elapsed_ms": 0.4,
+        }
         trials.append(trial)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -563,6 +586,7 @@ class TestFrontier11V2(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cg = Path(tmp) / "trial_cg"
             cg.mkdir()
+            (cg / "cgroup.procs").write_text("", encoding="utf-8")
             marker = Path(tmp) / "should_not_exist.txt"
 
             fake_fail = {
@@ -649,7 +673,157 @@ class TestFrontier11V2(unittest.TestCase):
         self.assertNotIn("chmod 777", content)
         self.assertNotIn("chmod a+w /sys/fs/cgroup/cgroup.procs", content)
         self.assertNotIn('chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/cgroup.procs', content)
-        self.assertIn("frontier11-c9398b3f-calc-repo-paired-v4-", content)
+        self.assertIn("frontier11-c9398b3f-calc-repo-paired-v5-", content)
+
+    def test_23_exact_proc_cgroup_path_rejects_suffix_match(self) -> None:
+        from unittest import mock
+
+        target = Path("/sys/fs/cgroup/frontier11/pair_01_expensive_trial_01")
+        # Suffix match in a DIFFERENT parent must be REJECTED
+        fake_wrong = "0::/other_parent/pair_01_expensive_trial_01\n"
+        with mock.patch.object(Path, "read_text", return_value=fake_wrong):
+            self.assertFalse(_proc_cgroup_matches(1234, target))
+        # Exact path match must PASS
+        fake_exact = "0::/frontier11/pair_01_expensive_trial_01\n"
+        with mock.patch.object(Path, "read_text", return_value=fake_exact):
+            self.assertTrue(_proc_cgroup_matches(1234, target))
+        # Non-cgroup root path must fail closed (False)
+        self.assertFalse(_proc_cgroup_matches(1234, Path("/tmp/not_a_cgroup/pair_01_expensive_trial_01")))
+
+    def test_24_membership_read_error_never_counts_as_empty(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "trial_cg"
+            cg.mkdir()
+            (cg / "cgroup.procs").write_text("", encoding="utf-8")
+
+            def fail_read(self_path, *_a, **_kw):
+                if self_path.name == "cgroup.procs":
+                    raise PermissionError(_errno.EACCES, "Permission denied")
+                return ""
+
+            with mock.patch.object(Path, "read_text", fail_read):
+                pids, err = _read_cgroup_pids_strict(cg)
+                self.assertIsNone(pids)
+                self.assertIsNotNone(err)
+
+                class FakeProc:
+                    pid = 99999999
+                    def poll(self):
+                        return -9
+
+                cleanup = _terminate_trial_group(FakeProc(), cg, grace_s=0.15)
+                self.assertFalse(cleanup["cleanup_confirmed"])
+                self.assertIsNone(cleanup["remaining_pids"])
+                self.assertIsNotNone(cleanup["cgroup_read_error"])
+
+    def test_25_bounded_sudo_placement_timeout_fails_closed(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "trial_cg"
+            cg.mkdir()
+            (cg / "cgroup.procs").write_text("", encoding="utf-8")
+
+            def fail_eacces(self_path, *_a, **_kw):
+                if self_path.name == "cgroup.procs":
+                    raise PermissionError(_errno.EACCES, "Permission denied")
+                return 0
+
+            with (
+                mock.patch.object(Path, "write_text", fail_eacces),
+                mock.patch("runner.shutil.which", return_value="/usr/bin/sudo"),
+                mock.patch(
+                    "runner.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["sudo", "-n", "tee"], timeout=0.5),
+                ),
+            ):
+                res = _place_pid_in_cgroup(
+                    12345,
+                    cg,
+                    allow_sudo_fallback=True,
+                    verify_proc_cgroup=False,
+                    placement_timeout_s=0.5,
+                )
+            self.assertFalse(res["placed"])
+            self.assertIn("timed out", res["error_detail"])
+            self.assertEqual(res["direct_errno"], _errno.EACCES)
+
+    def test_26_validator_rejects_missing_or_failed_placement_cleanup_receipts(self) -> None:
+        # Missing placement receipt
+        b1 = make_valid_bundle(15)
+        del b1["trials"][0]["placement"]
+        r1 = validate_bundle(b1, competitive=True)
+        self.assertFalse(r1["valid"])
+        self.assertTrue(any("missing placement receipt" in e for e in r1["errors"]))
+
+        # Null remaining_pids (read error disguised as empty)
+        b2 = make_valid_bundle(15)
+        b2["trials"][0]["cleanup"]["remaining_pids"] = None
+        r2 = validate_bundle(b2, competitive=True)
+        self.assertFalse(r2["valid"])
+        self.assertTrue(any("remaining_pids must be []" in e for e in r2["errors"]))
+
+        # Non-null cgroup_read_error
+        b3 = make_valid_bundle(15)
+        b3["trials"][0]["cleanup"]["cgroup_read_error"] = "EACCES"
+        r3 = validate_bundle(b3, competitive=True)
+        self.assertFalse(r3["valid"])
+        self.assertTrue(any("cgroup_read_error must be null" in e for e in r3["errors"]))
+
+        # Failed in_cgroup_procs
+        b4 = make_valid_bundle(15)
+        b4["trials"][0]["placement"]["in_cgroup_procs"] = False
+        r4 = validate_bundle(b4, competitive=True)
+        self.assertFalse(r4["valid"])
+        self.assertTrue(any("in_cgroup_procs must be True" in e for e in r4["errors"]))
+
+    def test_27_startup_failure_distinguished_from_executed_and_unattempted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            dummy_disk = Path(tmp) / "agent.ext4"
+            dummy_disk.write_bytes(b"ext4")
+
+            def mock_exec(item: dict, _o: Path, _b: dict) -> dict:
+                rec = map_raw_producer_to_trial(
+                    item,
+                    None,
+                    exit_code=None,
+                    timed_out=False,
+                    disk_clone_ms=4.0,
+                    runner_subprocess_wall_ms=10.0,
+                    cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+                    cgroup_counters=make_valid_cgroup_counters(),
+                    competitive=True,
+                )
+                rec["status"] = "INCOMPLETE_HOLD"
+                rec["trial_execution_state"] = "STARTUP_FAILED"
+                return rec
+
+            bundle, _report = run_session(
+                output_dir=out_dir,
+                pairs=15,
+                competitive=True,
+                cgroup_parent=Path(tmp) / "unused",
+                pinned_identities=PINNED_IDENTITIES,
+                agent_ext4=dummy_disk,
+                trial_executor=mock_exec,
+            )
+            self.assertEqual(bundle["checkpoint_state"]["startup_failed_trials"], 30)
+            self.assertEqual(bundle["checkpoint_state"]["executed_trials"], 0)
+            self.assertEqual(len(bundle["trials"]), 30)
+
+    def test_28_runner_startup_overhead_separated_from_producer_lifecycle(self) -> None:
+        b = make_valid_bundle(15)
+        t0 = b["trials"][0]
+        # Producer total_wall_ms must remain disjoint and separate from placement/cleanup overhead
+        self.assertIn("disk_clone_ms", t0["timing"])
+        self.assertIn("placement_elapsed_ms", t0["placement"])
+        self.assertIn("cleanup_elapsed_ms", t0["cleanup"])
+        self.assertNotEqual(t0["timing"]["producer_total_wall_ms"], t0["timing"]["disk_clone_ms"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
