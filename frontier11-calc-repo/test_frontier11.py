@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Offline regression test suite for Frontier XI v2 runner and strict validator.
+
+Covers all 5 corrective gates:
+  1. Complete cgroup v2 accounting (parent + child cpu/memory/io), rejection of
+     missing counters, RSS-to-cgroup substitution, and zero-I/O fallback.
+  2. Whole-trial vs unmeasured useful-work separation, disjoint phase timing /
+     restore timestamp verification, and separate disk_clone_ms for both arms.
+  3. Exact per-engine guest PATH/toolchain/persistence provenance and expected
+     initial test failure kept distinct from harness failure.
+  4. Pre-execution schedule check-in, atomic incremental checkpointing,
+     accurate SIGKILL vs OOM classification, and independent 15-pair competitive CLI gate.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from runner import (  # noqa: E402
+    build_schedule,
+    classify_termination,
+    map_raw_producer_to_trial,
+    prepare_trial_cgroup,
+    read_cgroup_v2_counters,
+    run_session,
+)
+from validator import SCHEMA_VERSION, validate_bundle  # noqa: E402
+
+PINNED_IDENTITIES = {
+    "expensive_commit": "c9398b3f6c0bece567a572d0d675504128f711a4",
+    "firecracker_version": "v1.18.0",
+    "kernel_sha256": "008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4",
+    "initramfs_sha256": "a7ae7af2dd5df7df0c92d07a9c14917166d529a35837f8d0141900ccc81f4726",
+    "agent_ext4_sha256": "11" * 32,
+    "repo_tar_sha256": "cae30af3c43682231e26730a1f99ff5158e34ee07c3cc1468886e1373c24c693",
+}
+
+
+def make_raw_producer(engine: str) -> dict:
+    base = {
+        "runtime": engine,
+        "memory_mib": 256,
+        "vcpus": 1,
+        "provision_to_ready_ms": 140.0 if engine == "expensive" else 165.0,
+        "extract_ms": 12.0,
+        "compile_and_initial_test_ms": 210.0,
+        "edit_recompile_and_verify_ms": 235.0,
+        "simulated_model_idle_ms": 250.2,
+        "snapshot_create_ms": 48.0,
+        "snapshot_manifest_bytes": 4096,
+        "snapshot_memory_bytes": 268435456,
+        "restore_ms": 24.0,
+        "restore_to_first_cmd_ms": 18.0,
+        "followup_verify_ms": 19.0,
+        "destroy_ms": 15.0 if engine == "expensive" else 420.0,
+        "total_wall_ms": 980.0 if engine == "expensive" else 1410.0,
+        "peak_rss_kib": 94208,
+        "host_disk_persisted": True,
+        "steps": [
+            {"step": "extract_repo", "elapsed_ms": 12.0, "ok": True, "output": "calc.c\ncalc.h\nmain.c"},
+            {
+                "step": "compile_and_initial_test",
+                "elapsed_ms": 210.0,
+                "ok": True,
+                "output": "FAIL pow(3,4)=3\nTESTS_FAIL:1\nEXIT=1",
+            },
+            {"step": "edit_recompile_verify", "elapsed_ms": 235.0, "ok": True, "output": "TESTS_PASS:3/3"},
+            {"step": "restored_first_cmd", "elapsed_ms": 18.0, "ok": True, "output": "CALC_OUT:81"},
+            {
+                "step": "followup_verify",
+                "elapsed_ms": 19.0,
+                "ok": True,
+                "output": "TESTS_PASS:3/3\nAGENT_PERSIST_MARKER_OK",
+            },
+        ],
+    }
+    if engine == "firecracker":
+        base["guest_path"] = "/usr/bin:/bin"
+        base["fixture_preflight_ok"] = True
+        base["fixture_preflight_ms"] = 4.2
+    else:
+        base["cpu_user_ms"] = 310.0
+        base["cpu_sys_ms"] = 45.0
+    return base
+
+
+def make_valid_cgroup_verification(trial_id: str) -> dict:
+    return {
+        "parent_path": "/sys/fs/cgroup/frontier11",
+        "parent_controllers": ["cpu", "io", "memory"],
+        "parent_subtree_control": ["cpu", "io", "memory"],
+        "child_path": f"/sys/fs/cgroup/frontier11/{trial_id}",
+        "child_controllers": ["cpu", "io", "memory"],
+        "required_controllers": ["cpu", "memory", "io"],
+        "parent_verified": True,
+        "child_verified": True,
+        "verified": True,
+        "missing_controllers": [],
+    }
+
+
+def make_valid_cgroup_counters() -> dict:
+    return {
+        "scope": "whole_trial",
+        "source": "cgroup_v2",
+        "cgroup_v2_verified": True,
+        "controllers_verified": ["cpu", "io", "memory"],
+        "accounting_complete": True,
+        "cgroup_substituted": False,
+        "missing_fields": [],
+        "trial_host_cpu_ms": 412.5,
+        "trial_cpu_user_ms": 340.0,
+        "trial_cpu_sys_ms": 72.5,
+        "cgroup_memory_peak_bytes": 112 * 1024 * 1024,
+        "trial_io_read_bytes": 8 * 1024 * 1024,
+        "trial_io_write_bytes": 4 * 1024 * 1024,
+        "cgroup_memory_events": {"oom": 0, "oom_kill": 0},
+    }
+
+
+def make_valid_bundle(pairs: int = 15) -> dict:
+    schedule = build_schedule(pairs)
+    trials = []
+    for item in schedule:
+        raw = make_raw_producer(item["engine"])
+        trial = map_raw_producer_to_trial(
+            item,
+            raw,
+            exit_code=0,
+            timed_out=False,
+            disk_clone_ms=6.4,
+            runner_subprocess_wall_ms=raw["total_wall_ms"] + 8.0,
+            cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+            cgroup_counters=make_valid_cgroup_counters(),
+            competitive=True,
+            runner_post_trial_debugfs_verified=True if item["engine"] == "firecracker" else None,
+        )
+        trials.append(trial)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "session_status": "FINISHED",
+        "competitive": True,
+        "declared_pairs": pairs,
+        "declared_trials": pairs * 2,
+        "resource_contract": {"vcpus": 1, "memory_mib": 256},
+        "pinned_identities": copy.deepcopy(PINNED_IDENTITIES),
+        "trials": trials,
+    }
+
+
+class TestFrontier11V2(unittest.TestCase):
+    def test_01_valid_15_pair_competitive_bundle_passes(self) -> None:
+        bundle = make_valid_bundle(15)
+        report = validate_bundle(bundle, competitive=True)
+        self.assertTrue(report["valid"], msg=report["errors"])
+        self.assertEqual(report["verdict"], "QUALIFIED_COMPETITIVE_VALID")
+        self.assertEqual(report["summary"]["matched_completed_pairs"], 15)
+        # Verify Expensive did NOT inject assumed guest_path
+        exp_trial = bundle["trials"][0]
+        self.assertEqual(exp_trial["engine"], "expensive")
+        self.assertIsNone(exp_trial["verification"]["guest_path_observed"])
+        self.assertEqual(
+            exp_trial["verification"]["guest_path_verification"]["mode"],
+            "frozen_binary_explicit_gcc_path",
+        )
+        # Verify Firecracker recorded observed guest_path
+        fc_trial = bundle["trials"][1]
+        self.assertEqual(fc_trial["engine"], "firecracker")
+        self.assertEqual(fc_trial["verification"]["guest_path_observed"], "/usr/bin:/bin")
+        # Verify separate disk_clone_ms recorded for both arms
+        self.assertEqual(exp_trial["timing"]["disk_clone_ms"], 6.4)
+        self.assertEqual(fc_trial["timing"]["disk_clone_ms"], 6.4)
+
+    def test_02_reject_missing_cgroup_counters_and_incomplete_hold(self) -> None:
+        # Runner must mark missing cgroup counters as INCOMPLETE_HOLD (never COMPLETED, never 0)
+        item = build_schedule(1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "cg_parent"
+            parent.mkdir()
+            (parent / "cgroup.controllers").write_text("cpu memory\n", encoding="utf-8")
+            (parent / "cgroup.subtree_control").write_text("cpu memory\n", encoding="utf-8")
+            cg_ver = prepare_trial_cgroup(parent, item["trial_id"])
+            self.assertFalse(cg_ver["verified"])
+            self.assertIn("io", cg_ver["missing_controllers"])
+            counters = read_cgroup_v2_counters(Path(cg_ver["child_path"]), cg_ver)
+            self.assertIsNone(counters["trial_io_read_bytes"])
+            self.assertIsNone(counters["trial_io_write_bytes"])
+            self.assertIsNone(counters["cgroup_memory_peak_bytes"])
+            trial = map_raw_producer_to_trial(
+                item,
+                make_raw_producer("expensive"),
+                exit_code=0,
+                timed_out=False,
+                disk_clone_ms=5.0,
+                runner_subprocess_wall_ms=1000.0,
+                cgroup_verification=cg_ver,
+                cgroup_counters=counters,
+                competitive=True,
+            )
+            self.assertEqual(trial["status"], "INCOMPLETE_HOLD")
+            self.assertIn("MISSING_CGROUP_V2_ACCOUNTING", trial["failure_reason"])
+
+        # Validator must reject bundle with missing memory.peak or missing io controller
+        bundle = make_valid_bundle(15)
+        bundle["trials"][0]["accounting"]["cgroup_memory_peak_bytes"] = None
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("cgroup_memory_peak_bytes" in e for e in report["errors"]))
+
+    def test_03_reject_rss_to_cgroup_substitution(self) -> None:
+        bundle = make_valid_bundle(15)
+        bundle["trials"][0]["accounting"]["cgroup_substituted"] = True
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("RSS-to-cgroup substitution" in e for e in report["errors"]))
+
+        bundle2 = make_valid_bundle(15)
+        bundle2["trials"][0]["accounting"]["source"] = "rusage_proc_fallback"
+        report2 = validate_bundle(bundle2, competitive=True)
+        self.assertFalse(report2["valid"])
+        self.assertTrue(any("accounting.source" in e for e in report2["errors"]))
+
+    def test_04_reject_zero_io_without_verified_io_controller(self) -> None:
+        bundle = make_valid_bundle(15)
+        bundle["trials"][0]["accounting"]["controllers_verified"] = ["cpu", "memory"]
+        bundle["trials"][0]["cgroup_verification"]["child_controllers"] = ["cpu", "memory"]
+        bundle["trials"][0]["accounting"]["trial_io_read_bytes"] = 0
+        bundle["trials"][0]["accounting"]["trial_io_write_bytes"] = 0
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("controllers_verified" in e or "child_controllers" in e for e in report["errors"]))
+
+    def test_05_reject_shorter_than_declared_pairs_in_competitive_mode(self) -> None:
+        short_bundle = make_valid_bundle(pairs=2)
+        report = validate_bundle(short_bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("declared_pairs == 15" in e for e in report["errors"]))
+        self.assertTrue(any("exactly 30 trials" in e for e in report["errors"]))
+
+    def test_06_reject_unattempted_trials_in_competitive_mode(self) -> None:
+        bundle = make_valid_bundle(15)
+        bundle["trials"][-1]["status"] = "UNATTEMPTED"
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("UNATTEMPTED" in e for e in report["errors"]))
+
+    def test_07_reject_phase_overlap_and_restore_timestamp_mismatch(self) -> None:
+        # Case A: sum of phases exceeds producer_total_wall_ms
+        bundle = make_valid_bundle(15)
+        bundle["trials"][0]["timing"]["producer_total_wall_ms"] = 500.0
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("overlapping phases" in e for e in report["errors"]))
+
+        # Case B: restore_to_first_cmd_ms inflated to include restore_ms (mismatches step elapsed_ms)
+        bundle2 = make_valid_bundle(15)
+        bundle2["trials"][0]["timing"]["restore_to_first_cmd_ms"] = 42.0  # 24.0 + 18.0
+        bundle2["trials"][0]["timing"]["useful_work_wall_ms"] += 24.0
+        report2 = validate_bundle(bundle2, competitive=True)
+        self.assertFalse(report2["valid"])
+        self.assertTrue(any("restored_first_cmd" in e and "mismatches" in e for e in report2["errors"]))
+
+    def test_08_reject_whole_trial_relabeled_as_useful_work_cpu(self) -> None:
+        bundle = make_valid_bundle(15)
+        bundle["trials"][0]["phase_accounting"]["useful_work_cpu_ms"] = 412.5
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("useful_work_cpu_ms" in e for e in report["errors"]))
+
+    def test_09_reject_injected_assumed_guest_path_on_expensive(self) -> None:
+        bundle = make_valid_bundle(15)
+        bundle["trials"][0]["verification"]["guest_path_verification"]["guest_path"] = "/usr/bin:/bin"
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("must not inject assumed guest_path" in e for e in report["errors"]))
+
+    def test_10_sigkill_vs_oom_classification(self) -> None:
+        # SIGKILL with cgroup oom_kill > 0 => OOM_KILLED
+        st1, _ = classify_termination(-9, False, {"oom": 1, "oom_kill": 1})
+        self.assertEqual(st1, "OOM_KILLED")
+
+        # SIGKILL with oom_kill == 0 and oom == 0 => UNKNOWN_SIGNAL_TERMINATION
+        st2, _ = classify_termination(-9, False, {"oom": 0, "oom_kill": 0})
+        self.assertEqual(st2, "UNKNOWN_SIGNAL_TERMINATION")
+
+        # SIGKILL without memory.events => UNKNOWN_SIGNAL_TERMINATION
+        st3, _ = classify_termination(-9, False, None)
+        self.assertEqual(st3, "UNKNOWN_SIGNAL_TERMINATION")
+
+        # Validator rejects OOM_KILLED when memory.events shows 0 OOM kills
+        bundle = make_valid_bundle(15)
+        bundle["trials"][2]["status"] = "OOM_KILLED"
+        bundle["trials"][2]["exit_code"] = -9
+        bundle["trials"][2]["failure_reason"] = "claimed OOM"
+        bundle["trials"][2]["accounting"]["cgroup_memory_events"] = {"oom": 0, "oom_kill": 0}
+        report = validate_bundle(bundle, competitive=True)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("OOM_KILLED requires cgroup memory.events" in e for e in report["errors"]))
+
+    def test_11_expected_initial_test_failure_distinct_from_harness_failure(self) -> None:
+        item = build_schedule(1)[0]
+        raw = make_raw_producer("expensive")
+        trial = map_raw_producer_to_trial(
+            item,
+            raw,
+            exit_code=0,
+            timed_out=False,
+            disk_clone_ms=4.0,
+            runner_subprocess_wall_ms=990.0,
+            cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+            cgroup_counters=make_valid_cgroup_counters(),
+            competitive=True,
+        )
+        self.assertEqual(trial["status"], "COMPLETED")
+        self.assertTrue(trial["verification"]["expected_initial_test_failure_observed"])
+        self.assertFalse(trial["verification"]["harness_failure"])
+
+    def test_12_pre_execution_schedule_and_incremental_checkpointing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            dummy_disk = Path(tmp) / "agent.ext4"
+            dummy_disk.write_bytes(b"ext4")
+
+            calls = {"n": 0}
+
+            class SimulatedDeadlineAbort(RuntimeError):
+                pass
+
+            def mock_executor(item: dict, _out: Path, _bundle: dict) -> dict:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    # Verify schedule.json and initial 30-trial UNATTEMPTED bundle already exist on disk!
+                    sched = json.loads((out_dir / "schedule.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(sched["trials"]), 30)
+                    initial_bundle = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
+                    self.assertEqual(initial_bundle["checkpoint_state"]["unattempted_trials"], 30)
+                    return map_raw_producer_to_trial(
+                        item,
+                        make_raw_producer(item["engine"]),
+                        exit_code=0,
+                        timed_out=False,
+                        disk_clone_ms=5.0,
+                        runner_subprocess_wall_ms=1000.0,
+                        cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+                        cgroup_counters=make_valid_cgroup_counters(),
+                        competitive=True,
+                    )
+                if calls["n"] == 2:
+                    return map_raw_producer_to_trial(
+                        item,
+                        None,
+                        exit_code=-9,
+                        timed_out=False,
+                        disk_clone_ms=5.0,
+                        runner_subprocess_wall_ms=100.0,
+                        cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+                        cgroup_counters=make_valid_cgroup_counters(),
+                        competitive=True,
+                    )
+                raise SimulatedDeadlineAbort("45-minute runner deadline reached")
+
+            with self.assertRaises(SimulatedDeadlineAbort):
+                run_session(
+                    output_dir=out_dir,
+                    pairs=15,
+                    competitive=True,
+                    cgroup_parent=Path(tmp) / "unused",
+                    pinned_identities=PINNED_IDENTITIES,
+                    agent_ext4=dummy_disk,
+                    trial_executor=mock_executor,
+                )
+
+            # Confirm incremental checkpoint survived abort with 1 COMPLETED, 1 UNKNOWN_SIGNAL_TERMINATION, 28 UNATTEMPTED
+            saved = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["checkpoint_state"]["completed_trials"], 1)
+            self.assertEqual(saved["checkpoint_state"]["failed_or_other_trials"], 1)
+            self.assertEqual(saved["checkpoint_state"]["unattempted_trials"], 28)
+            self.assertEqual(saved["trials"][0]["status"], "COMPLETED")
+            self.assertEqual(saved["trials"][1]["status"], "UNKNOWN_SIGNAL_TERMINATION")
+            self.assertEqual(saved["trials"][2]["status"], "UNATTEMPTED")
+
+    def test_13_cli_validator_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            valid_path = Path(tmp) / "valid.json"
+            short_path = Path(tmp) / "short.json"
+            valid_path.write_text(json.dumps(make_valid_bundle(15)), encoding="utf-8")
+            short_path.write_text(json.dumps(make_valid_bundle(2)), encoding="utf-8")
+
+            res_ok = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "validator.py"), str(valid_path), "--competitive"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
+
+            res_fail = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "validator.py"), str(short_path), "--competitive"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_fail.returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
