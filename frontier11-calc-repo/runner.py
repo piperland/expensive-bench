@@ -606,19 +606,22 @@ def _live_pgroup_pids_strict(pgid: int) -> tuple[list[int] | None, str | None]:
             stat = (entry / "stat").read_text(encoding="utf-8")
         except FileNotFoundError:
             continue
-        except OSError:
-            continue
+        except OSError as exc:
+            err_no, err_name = _errno_info(exc)
+            if err_no in (errno.ENOENT, errno.ESRCH):
+                continue
+            return None, f"/proc/{pid}/stat read error ({err_name or err_no}): {exc}"
         rparen = stat.rfind(")")
         if rparen == -1:
-            continue
+            return None, f"/proc/{pid}/stat malformed: missing ')' delimiter"
         fields = stat[rparen + 2 :].split()
         if len(fields) < 3:
-            continue
+            return None, f"/proc/{pid}/stat malformed: expected >=3 fields after comm, got {len(fields)}"
         state = fields[0]
         try:
             pgrp = int(fields[2])
         except ValueError:
-            continue
+            return None, f"/proc/{pid}/stat malformed: non-integer pgrp {fields[2]!r}"
         if pgrp == pgid and state not in ("Z", "X"):
             live.append(pid)
     return sorted(live), None
@@ -931,26 +934,29 @@ def _run_in_cgroup(
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
         wall_ms = (time.monotonic() - t0) * 1000.0
+        t_clean = time.monotonic()
         stray_pids, stray_err = _read_cgroup_pids_strict(child_cgroup)
-        if stray_err is not None:
+        live_pg, pg_err = _live_pgroup_pids_strict(proc.pid)
+        pg_empty = (pg_err is None) and (live_pg is not None) and (len(live_pg) == 0)
+        if stray_err is not None or pg_err is not None:
             cleanup = {
                 "cleanup_confirmed": False,
                 "cleanup_method": "read_error_fail_closed",
-                "process_group_empty": False,
-                "remaining_pids": None,
-                "cgroup_read_error": stray_err,
-                "cleanup_elapsed_ms": 0.0,
+                "process_group_empty": pg_empty,
+                "remaining_pids": stray_pids,
+                "cgroup_read_error": stray_err or pg_err,
+                "cleanup_elapsed_ms": round((time.monotonic() - t_clean) * 1000.0, 3),
             }
-        elif stray_pids:
+        elif stray_pids or live_pg:
             cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
         else:
             cleanup = {
                 "cleanup_confirmed": True,
-                "cleanup_method": "clean_exit",
+                "cleanup_method": "clean_exit_verified",
                 "process_group_empty": True,
                 "remaining_pids": [],
                 "cgroup_read_error": None,
-                "cleanup_elapsed_ms": 0.0,
+                "cleanup_elapsed_ms": round((time.monotonic() - t_clean) * 1000.0, 3),
             }
         return proc.returncode, False, stdout, stderr, wall_ms, cleanup, placement
     except subprocess.TimeoutExpired as exc:
@@ -1129,7 +1135,23 @@ def run_session(
     _update_checkpoint(output_dir, bundle, competitive=competitive)
 
     if trial_executor is None:
-        parent_preflight = verify_cgroup_parent(cgroup_parent)
+        try:
+            parent_preflight = verify_cgroup_parent(cgroup_parent)
+        except Exception as exc:
+            err_no, err_name = _errno_info(exc)
+            msg = f"{type(exc).__name__}: {exc}"
+            bundle["session_status"] = "INCOMPLETE_HOLD"
+            bundle["preflight_hold_reason"] = f"CGROUP_V2_PARENT_PREFLIGHT_EXCEPTION: {msg}"
+            bundle["startup_error"] = {
+                "stage": "cgroup_parent_preflight",
+                "trial_id": None,
+                "errno": err_no,
+                "errno_name": err_name,
+                "message": msg,
+            }
+            bundle["session_finished_at_utc"] = utc_now_iso()
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            return bundle, report
         bundle["cgroup_parent_preflight"] = parent_preflight
         if competitive and not parent_preflight["parent_verified"]:
             bundle["session_status"] = "INCOMPLETE_HOLD"
@@ -1144,10 +1166,53 @@ def run_session(
                 "errno_name": None,
                 "message": bundle["preflight_hold_reason"],
             }
+            bundle["session_finished_at_utc"] = utc_now_iso()
             report = _update_checkpoint(output_dir, bundle, competitive=competitive)
             return bundle, report
 
-        placement_preflight = preflight_child_placement(cgroup_parent)
+        try:
+            placement_preflight = preflight_child_placement(cgroup_parent)
+        except Exception as exc:
+            err_no, err_name = _errno_info(exc)
+            msg = f"{type(exc).__name__}: {exc}"
+            placement_preflight = {
+                "verified": False,
+                "runner_uid": os.getuid(),
+                "runner_gid": os.getgid(),
+                "child_uid": None,
+                "child_gid": None,
+                "identity_match": False,
+                "exit_code": None,
+                "timed_out": False,
+                "elapsed_ms": 0.0,
+                "cgroup_verification": None,
+                "placement": None,
+                "cleanup": {
+                    "cleanup_confirmed": False,
+                    "cleanup_method": "preflight_exception",
+                    "process_group_empty": False,
+                    "remaining_pids": None,
+                    "cgroup_read_error": msg,
+                    "cleanup_elapsed_ms": 0.0,
+                },
+                "error_detail": msg,
+            }
+            bundle["cgroup_placement_preflight"] = placement_preflight
+            atomic_write_json(output_dir / "placement-preflight.json", placement_preflight)
+            bundle["session_status"] = "INCOMPLETE_HOLD"
+            bundle["preflight_hold_reason"] = f"CGROUP_V2_PLACEMENT_PREFLIGHT_EXCEPTION: {msg}"
+            bundle["startup_error"] = {
+                "stage": "cgroup_placement_preflight",
+                "trial_id": None,
+                "errno": err_no,
+                "errno_name": err_name,
+                "direct_errno": err_no,
+                "direct_errno_name": err_name,
+                "message": msg,
+            }
+            bundle["session_finished_at_utc"] = utc_now_iso()
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            return bundle, report
         bundle["cgroup_placement_preflight"] = placement_preflight
         atomic_write_json(output_dir / "placement-preflight.json", placement_preflight)
         _update_checkpoint(output_dir, bundle, competitive=competitive)
@@ -1167,6 +1232,7 @@ def run_session(
                 "direct_errno_name": pl.get("direct_errno_name"),
                 "message": placement_preflight.get("error_detail"),
             }
+            bundle["session_finished_at_utc"] = utc_now_iso()
             report = _update_checkpoint(output_dir, bundle, competitive=competitive)
             return bundle, report
 
@@ -1255,7 +1321,8 @@ def run_session(
                             "cleanup_confirmed": False,
                             "cleanup_method": "exception",
                             "process_group_empty": False,
-                            "remaining_pids": [],
+                            "remaining_pids": None,
+                            "cgroup_read_error": f"{type(exc).__name__}: {exc}",
                             "cleanup_elapsed_ms": 0.0,
                         }
                         placement_info = {

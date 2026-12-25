@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from runner import (  # noqa: E402
+    _live_pgroup_pids_strict,
     _place_pid_in_cgroup,
     _proc_cgroup_matches,
     _read_cgroup_pids_strict,
@@ -824,6 +825,133 @@ class TestFrontier11V2(unittest.TestCase):
         self.assertIn("placement_elapsed_ms", t0["placement"])
         self.assertIn("cleanup_elapsed_ms", t0["cleanup"])
         self.assertNotEqual(t0["timing"]["producer_total_wall_ms"], t0["timing"]["disk_clone_ms"])
+
+    def test_29_normal_exit_verifies_pgroup_and_fails_closed_on_read_error(self) -> None:
+        from unittest import mock
+
+        with mock.patch(
+            "runner._live_pgroup_pids_strict",
+            return_value=(None, "/proc/1234/stat read error (EACCES): Permission denied"),
+        ):
+            rc, timed_out, stdout, _stderr, _wall, cleanup, placement = _run_in_cgroup(
+                [sys.executable, "-c", "print('ok')"],
+                {},
+                None,
+                timeout_s=5.0,
+            )
+        self.assertEqual(rc, 0)
+        self.assertFalse(timed_out)
+        self.assertEqual(stdout.strip(), "ok")
+        self.assertTrue(placement["placed"])
+        self.assertFalse(cleanup["cleanup_confirmed"])
+        self.assertFalse(cleanup["process_group_empty"])
+        self.assertEqual(cleanup["cleanup_method"], "read_error_fail_closed")
+        self.assertIn("EACCES", cleanup["cgroup_read_error"])
+
+        # Normal exit when pgroup still reports a live stray PID must invoke _terminate_trial_group
+        with (
+            mock.patch("runner._live_pgroup_pids_strict", side_effect=[([4242], None), ([], None)]),
+            mock.patch("runner._terminate_trial_group", return_value={
+                "cleanup_confirmed": True,
+                "cleanup_method": "process_group_sigkill",
+                "process_group_empty": True,
+                "remaining_pids": [],
+                "cgroup_read_error": None,
+                "cleanup_elapsed_ms": 1.2,
+            }) as mock_term,
+        ):
+            rc2, _to2, _out2, _err2, _w2, cleanup2, _pl2 = _run_in_cgroup(
+                [sys.executable, "-c", "print('stray')"],
+                {},
+                None,
+                timeout_s=5.0,
+            )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(mock_term.call_count, 1)
+        self.assertEqual(cleanup2["cleanup_method"], "process_group_sigkill")
+
+    def test_30_unreadable_proc_stat_never_returns_empty(self) -> None:
+        import errno as _errno
+        from unittest import mock
+
+        fake_entry = Path("/proc/54321")
+
+        def fail_eacces(self_path, *_a, **_kw):
+            if self_path == fake_entry / "stat":
+                raise PermissionError(_errno.EACCES, "Permission denied")
+            return ""
+
+        with (
+            mock.patch.object(Path, "is_dir", return_value=True),
+            mock.patch.object(Path, "iterdir", return_value=[fake_entry]),
+            mock.patch.object(Path, "read_text", fail_eacces),
+        ):
+            pids, err = _live_pgroup_pids_strict(54321)
+        self.assertIsNone(pids)
+        self.assertIsNotNone(err)
+        self.assertIn("EACCES", err)
+
+        # FileNotFoundError (process vanished mid-scan) must remain a safe skip
+        def fail_enoent(self_path, *_a, **_kw):
+            if self_path == fake_entry / "stat":
+                raise FileNotFoundError(_errno.ENOENT, "No such file or directory")
+            return ""
+
+        with (
+            mock.patch.object(Path, "is_dir", return_value=True),
+            mock.patch.object(Path, "iterdir", return_value=[fake_entry]),
+            mock.patch.object(Path, "read_text", fail_enoent),
+        ):
+            pids_ok, err_ok = _live_pgroup_pids_strict(54321)
+        self.assertEqual(pids_ok, [])
+        self.assertIsNone(err_ok)
+
+    def test_31_preflight_startup_exception_writes_terminal_receipt(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            dummy_disk = Path(tmp) / "agent.ext4"
+            dummy_disk.write_bytes(b"ext4")
+            parent = Path(tmp) / "cg_parent"
+            parent.mkdir()
+            with (
+                mock.patch(
+                    "runner.verify_cgroup_parent",
+                    return_value={
+                        "parent_path": str(parent),
+                        "parent_controllers": ["cpu", "io", "memory"],
+                        "parent_subtree_control": ["cpu", "io", "memory"],
+                        "required_controllers": ["cpu", "io", "memory"],
+                        "parent_verified": True,
+                        "missing_controllers": [],
+                    },
+                ),
+                mock.patch(
+                    "runner.preflight_child_placement",
+                    side_effect=RuntimeError("synthetic preflight crash"),
+                ),
+            ):
+                bundle, _report = run_session(
+                    output_dir=out_dir,
+                    pairs=15,
+                    competitive=True,
+                    cgroup_parent=parent,
+                    pinned_identities=PINNED_IDENTITIES,
+                    agent_ext4=dummy_disk,
+                )
+
+            self.assertEqual(bundle["session_status"], "INCOMPLETE_HOLD")
+            self.assertIsNotNone(bundle.get("session_finished_at_utc"))
+            self.assertEqual(bundle["startup_error"]["stage"], "cgroup_placement_preflight")
+            self.assertIn("synthetic preflight crash", bundle["startup_error"]["message"])
+            self.assertTrue((out_dir / "placement-preflight.json").is_file())
+            self.assertTrue((out_dir / "bundle.json").is_file())
+            self.assertTrue((out_dir / "summary.json").is_file())
+            disk_bundle = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_bundle["session_status"], "INCOMPLETE_HOLD")
+            self.assertEqual(len(disk_bundle["trials"]), 30)
+            self.assertEqual(disk_bundle["checkpoint_state"]["unattempted_trials"], 30)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
