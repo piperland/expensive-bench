@@ -166,6 +166,7 @@ def main() -> int:
     ap.add_argument("--initramfs", required=True)
     ap.add_argument("--disk", required=True)
     ap.add_argument("--output", required=True)
+    ap.add_argument("--retain-work-disk", default=None, help="Optional host path to write and retain the final working ext4 disk for independent verification.")
     args = ap.parse_args()
 
     td = Path(tempfile.mkdtemp(prefix="fc_agent_"))
@@ -174,7 +175,11 @@ def main() -> int:
     preflight=None
     steps=[]
     try:
-        work_disk = td / "work.ext4"
+        if args.retain_work_disk:
+            work_disk = Path(args.retain_work_disk)
+            work_disk.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            work_disk = td / "work.ext4"
         shutil.copyfile(args.disk, work_disk)
         sock1 = str(td / "fc1.sock")
         sock2 = str(td / "fc2.sock")
@@ -348,7 +353,13 @@ def main() -> int:
             "fixture_preflight_excluded_from_boot_latency":True,
             "fixture_preflight_ms":preflight_ms,
             "total_wall_includes_fixture_preflight":True,
-            "host_disk_verification":{"exit_code":disk_check.returncode,"stdout":disk_check.stdout,"stderr":disk_check.stderr},
+            "host_disk_verification":{
+                "exit_code":disk_check.returncode,
+                "stdout":disk_check.stdout,
+                "stderr":disk_check.stderr,
+                "checked_fs_path":"/workspace/final_state.txt",
+                "retained_work_disk_path":str(work_disk) if args.retain_work_disk else None,
+            },
             "steps": steps,
         }
         Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")

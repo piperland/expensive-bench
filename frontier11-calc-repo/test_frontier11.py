@@ -95,6 +95,12 @@ def make_raw_producer(engine: str) -> dict:
         base["guest_path"] = "/usr/bin:/bin"
         base["fixture_preflight_ok"] = True
         base["fixture_preflight_ms"] = 4.2
+        base["host_disk_verification"] = {
+            "exit_code": 0,
+            "stdout": "AGENT_PERSIST_MARKER_OK\n",
+            "stderr": "",
+            "checked_fs_path": "/workspace/final_state.txt",
+        }
     else:
         base["cpu_user_ms"] = 310.0
         base["cpu_sys_ms"] = 45.0
@@ -140,6 +146,23 @@ def make_valid_bundle(pairs: int = 15) -> dict:
     trials = []
     for item in schedule:
         raw = make_raw_producer(item["engine"])
+        indep = {
+            "status": "VERIFIED",
+            "verified": True,
+            "method": "independent_debugfs_cat",
+            "disk_path_checked": f"/tmp/{item['trial_id']}_final.ext4",
+            "disk_sha256": "22" * 32,
+            "input_disk_sha256": PINNED_IDENTITIES["agent_ext4_sha256"],
+            "disk_mutated_from_input": True,
+            "checked_fs_path": "/workspace/final_state.txt",
+            "command": ["debugfs", "-R", "cat /workspace/final_state.txt", f"/tmp/{item['trial_id']}_final.ext4"],
+            "exit_code": 0,
+            "stdout": "AGENT_PERSIST_MARKER_OK\n",
+            "stderr": "",
+            "marker_expected": "AGENT_PERSIST_MARKER_OK",
+            "marker_matched": True,
+            "elapsed_ms": 3.1,
+        }
         trial = map_raw_producer_to_trial(
             item,
             raw,
@@ -150,7 +173,7 @@ def make_valid_bundle(pairs: int = 15) -> dict:
             cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
             cgroup_counters=make_valid_cgroup_counters(),
             competitive=True,
-            runner_post_trial_debugfs_verified=True if item["engine"] == "firecracker" else None,
+            independent_persistence_receipt=indep,
         )
         trial["trial_execution_state"] = "EXECUTED"
         trial["placement"] = {
@@ -952,6 +975,164 @@ class TestFrontier11V2(unittest.TestCase):
             self.assertEqual(disk_bundle["session_status"], "INCOMPLETE_HOLD")
             self.assertEqual(len(disk_bundle["trials"]), 30)
             self.assertEqual(disk_bundle["checkpoint_state"]["unattempted_trials"], 30)
+
+    def test_32_persistence_rejects_wrong_path_and_unchanged_disk(self) -> None:
+        # Negative 1: wrong path (/final_state.txt instead of /workspace/final_state.txt)
+        b1 = make_valid_bundle(15)
+        b1["trials"][1]["verification"]["host_disk_persistence_verification"]["independent_verification"]["checked_fs_path"] = "/final_state.txt"
+        r1 = validate_bundle(b1, competitive=True)
+        self.assertFalse(r1["valid"])
+        self.assertTrue(any("/workspace/final_state.txt" in e for e in r1["errors"]))
+
+        # Negative 2: unchanged input disk (disk_mutated_from_input=False)
+        b2 = make_valid_bundle(15)
+        b2["trials"][1]["verification"]["host_disk_persistence_verification"]["independent_verification"]["disk_mutated_from_input"] = False
+        r2 = validate_bundle(b2, competitive=True)
+        self.assertFalse(r2["valid"])
+        self.assertTrue(any("disk_mutated_from_input=True" in e for e in r2["errors"]))
+
+    def test_33_persistence_rejects_contradiction_and_missing_transcript(self) -> None:
+        # Negative 1: producer reports True, independent reports False/FAILED
+        b1 = make_valid_bundle(15)
+        ind = b1["trials"][1]["verification"]["host_disk_persistence_verification"]["independent_verification"]
+        ind["status"] = "FAILED"
+        ind["verified"] = False
+        ind["marker_matched"] = False
+        r1 = validate_bundle(b1, competitive=True)
+        self.assertFalse(r1["valid"])
+        self.assertTrue(any("contradictory persistence evidence" in e for e in r1["errors"]))
+
+        # Negative 2: VERIFIED without valid stdout transcript
+        b2 = make_valid_bundle(15)
+        b2["trials"][1]["verification"]["host_disk_persistence_verification"]["independent_verification"]["stdout"] = ""
+        r2 = validate_bundle(b2, competitive=True)
+        self.assertFalse(r2["valid"])
+        self.assertTrue(any("missing valid debugfs transcript" in e for e in r2["errors"]))
+
+    def test_34_frozen_expensive_unavailable_independent_verification_fails_strict_competitive(self) -> None:
+        # Frozen c9398b3f Expensive deletes its internal work_disk: must NOT pass strict --competitive
+        schedule = build_schedule(15)
+        trials = []
+        for item in schedule:
+            raw = make_raw_producer(item["engine"])
+            indep = None if item["engine"] == "expensive" else {
+                "status": "VERIFIED",
+                "verified": True,
+                "method": "independent_debugfs_cat",
+                "disk_path_checked": f"/tmp/{item['trial_id']}_final.ext4",
+                "disk_sha256": "22" * 32,
+                "input_disk_sha256": PINNED_IDENTITIES["agent_ext4_sha256"],
+                "disk_mutated_from_input": True,
+                "checked_fs_path": "/workspace/final_state.txt",
+                "command": ["debugfs", "-R", "cat /workspace/final_state.txt", f"/tmp/{item['trial_id']}_final.ext4"],
+                "exit_code": 0,
+                "stdout": "AGENT_PERSIST_MARKER_OK\n",
+                "stderr": "",
+                "marker_expected": "AGENT_PERSIST_MARKER_OK",
+                "marker_matched": True,
+                "elapsed_ms": 2.5,
+            }
+            t = map_raw_producer_to_trial(
+                item,
+                raw,
+                exit_code=0,
+                timed_out=False,
+                disk_clone_ms=6.0,
+                runner_subprocess_wall_ms=raw["total_wall_ms"] + 5.0,
+                cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+                cgroup_counters=make_valid_cgroup_counters(),
+                competitive=True,
+                independent_persistence_receipt=indep,
+            )
+            t["trial_execution_state"] = "EXECUTED"
+            t["placement"] = {
+                "placed": True, "method": "direct_write", "direct_errno": None, "direct_errno_name": None,
+                "final_errno": None, "final_errno_name": None, "error_detail": None,
+                "in_cgroup_procs": True, "proc_cgroup_match": True, "placement_elapsed_ms": 1.0,
+            }
+            t["cleanup"] = {
+                "cleanup_confirmed": True, "cleanup_method": "clean_exit_verified",
+                "process_group_empty": True, "remaining_pids": [], "cgroup_read_error": None, "cleanup_elapsed_ms": 0.4,
+            }
+            trials.append(t)
+        bundle = {
+            "schema_version": SCHEMA_VERSION,
+            "session_status": "FINISHED",
+            "competitive": True,
+            "declared_pairs": 15,
+            "declared_trials": 30,
+            "resource_contract": {"vcpus": 1, "memory_mib": 256},
+            "pinned_identities": PINNED_IDENTITIES,
+            "trials": trials,
+        }
+        # Strict competitive rejects unverified frozen binary
+        r_comp = validate_bundle(bundle, competitive=True)
+        self.assertFalse(r_comp["valid"])
+        self.assertTrue(any("UNAVAILABLE_FROZEN_BINARY" in e for e in r_comp["errors"]))
+        # Non-competitive schema validation still preserves the limitation transparently
+        r_non = validate_bundle(bundle, competitive=False)
+        self.assertTrue(r_non["valid"], r_non["errors"])
+
+    def test_35_reject_memory_peak_as_residency_and_overlapping_composite_cost(self) -> None:
+        b1 = make_valid_bundle(15)
+        b1["trials"][0]["accounting"]["memory_peak_is_residency_time"] = True
+        r1 = validate_bundle(b1, competitive=True)
+        self.assertFalse(r1["valid"])
+        self.assertTrue(any("memory residency time" in e for e in r1["errors"]))
+
+        b2 = make_valid_bundle(15)
+        b2["trials"][0]["accounting"]["composite_cost_usd"] = 0.00042
+        r2 = validate_bundle(b2, competitive=True)
+        self.assertFalse(r2["valid"])
+        self.assertTrue(any("composite_cost_usd is forbidden" in e for e in r2["errors"]))
+
+        b3 = make_valid_bundle(15)
+        b3["trials"][0]["timing"]["end_to_end_trial_wall_ms"] = 100.0
+        r3 = validate_bundle(b3, competitive=True)
+        self.assertFalse(r3["valid"])
+        self.assertTrue(any("end_to_end_trial_wall_ms" in e for e in r3["errors"]))
+
+    def test_36_verify_ext4_debugfs_positive_and_negative_transcripts(self) -> None:
+        from unittest import mock
+        from runner import _verify_ext4_debugfs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp) / "final.ext4"
+            disk.write_bytes(b"mutated-ext4-bytes")
+            fake_ok = subprocess.CompletedProcess(
+                args=["debugfs"], returncode=0, stdout="AGENT_PERSIST_MARKER_OK\n", stderr="debugfs 1.47.0\n"
+            )
+            with (
+                mock.patch("runner.shutil.which", return_value="/sbin/debugfs"),
+                mock.patch("runner.subprocess.run", return_value=fake_ok) as m_run,
+            ):
+                rec = _verify_ext4_debugfs(disk, input_disk_sha256="00" * 32)
+            self.assertEqual(rec["status"], "VERIFIED")
+            self.assertTrue(rec["verified"])
+            self.assertTrue(rec["disk_mutated_from_input"])
+            self.assertEqual(rec["checked_fs_path"], "/workspace/final_state.txt")
+            self.assertIn("cat /workspace/final_state.txt", m_run.call_args[0][0])
+
+            # Same SHA-256 as input disk must FAIL (proves unchanged input disk is rejected)
+            with (
+                mock.patch("runner.shutil.which", return_value="/sbin/debugfs"),
+                mock.patch("runner.subprocess.run", return_value=fake_ok),
+            ):
+                rec_same = _verify_ext4_debugfs(disk, input_disk_sha256=rec["disk_sha256"])
+            self.assertEqual(rec_same["status"], "FAILED")
+            self.assertFalse(rec_same["verified"])
+            self.assertFalse(rec_same["disk_mutated_from_input"])
+
+    def test_37_reproduce_medians_computes_exact_30_trial_medians(self) -> None:
+        from reproduce_medians import compute_medians_from_bundle
+
+        b = make_valid_bundle(15)
+        res = compute_medians_from_bundle(b)
+        self.assertEqual(res["total_trials_in_bundle"], 30)
+        self.assertEqual(res["completed_counts"], {"expensive": 15, "firecracker": 15})
+        self.assertEqual(res["medians"]["expensive"]["useful_work_wall_ms"], 494.0)
+        self.assertEqual(res["medians"]["firecracker"]["useful_work_wall_ms"], 494.0)
+        self.assertEqual(res["medians"]["expensive"]["trial_host_cpu_ms"], 412.5)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

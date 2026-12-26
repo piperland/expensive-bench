@@ -121,8 +121,14 @@ def _validate_cgroup_and_accounting(
         errors.append(f"{tid}: missing accounting object")
         return
 
-    if acct.get("scope") != "whole_trial":
-        errors.append(f"{tid}: accounting.scope must be 'whole_trial', got {acct.get('scope')!r}")
+    if acct.get("scope") not in ("producer_subprocess_tree", "whole_trial"):
+        errors.append(
+            f"{tid}: accounting.scope must be 'producer_subprocess_tree' or 'whole_trial', got {acct.get('scope')!r}"
+        )
+    if acct.get("memory_peak_is_residency_time") is True:
+        errors.append(f"{tid}: memory peak must never be presented as memory residency time")
+    if acct.get("composite_cost_usd") is not None:
+        errors.append(f"{tid}: overlapping CPU/memory composite_cost_usd is forbidden")
 
     if acct.get("cgroup_substituted") is not False:
         errors.append(f"{tid}: RSS-to-cgroup substitution is forbidden (cgroup_substituted={acct.get('cgroup_substituted')!r})")
@@ -198,6 +204,14 @@ def _validate_timing(trial: dict[str, Any], tid: str, errors: list[str]) -> None
 
     if not _is_finite_nonneg(timing.get("disk_clone_ms")):
         errors.append(f"{tid}: timing.disk_clone_ms must be a non-negative number, got {timing.get('disk_clone_ms')!r}")
+    e2e = timing.get("end_to_end_trial_wall_ms")
+    if e2e is not None:
+        if not _is_finite_nonneg(e2e):
+            errors.append(f"{tid}: timing.end_to_end_trial_wall_ms must be non-negative, got {e2e!r}")
+        elif _is_finite_nonneg(timing.get("producer_total_wall_ms")) and float(e2e) + 0.1 < float(timing["producer_total_wall_ms"]):
+            errors.append(
+                f"{tid}: timing.end_to_end_trial_wall_ms={e2e} < producer_total_wall_ms={timing['producer_total_wall_ms']}"
+            )
 
     prod_total = timing.get("producer_total_wall_ms")
     if not _is_finite_nonneg(prod_total) or prod_total <= 0.0:
@@ -261,7 +275,7 @@ def _validate_timing(trial: dict[str, Any], tid: str, errors: list[str]) -> None
             )
 
 
-def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str]) -> None:
+def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str], competitive: bool = True) -> None:
     engine = trial.get("engine")
     ver = trial.get("verification")
     if not isinstance(ver, dict):
@@ -320,10 +334,69 @@ def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str]) -
             else:
                 errors.append(f"{tid}: invalid expensive guest_path_verification.mode: {mode!r}")
 
-    # Verify host disk persistence provenance
+    # Verify host disk persistence provenance (strict separation of producer vs independent verification)
     hd_ver = ver.get("host_disk_persistence_verification")
     if not isinstance(hd_ver, dict) or hd_ver.get("producer_reported") is not True:
         errors.append(f"{tid}: missing or unverified host_disk_persistence_verification")
+    else:
+        prod_v = hd_ver.get("producer_verification")
+        indep_v = hd_ver.get("independent_verification")
+        if not isinstance(prod_v, dict):
+            errors.append(f"{tid}: missing host_disk_persistence_verification.producer_verification")
+        elif prod_v.get("producer_reported") is not True:
+            errors.append(f"{tid}: producer_verification.producer_reported must be True")
+
+        if not isinstance(indep_v, dict):
+            errors.append(f"{tid}: missing host_disk_persistence_verification.independent_verification")
+        else:
+            ind_status = indep_v.get("status")
+            ind_verified = indep_v.get("verified")
+            checked_path = indep_v.get("checked_fs_path")
+            if checked_path != "/workspace/final_state.txt":
+                errors.append(
+                    f"{tid}: independent_verification.checked_fs_path must be '/workspace/final_state.txt', got {checked_path!r}"
+                )
+            if ind_status == "FAILED" or ind_verified is False:
+                errors.append(f"{tid}: independent host disk persistence verification failed (status={ind_status!r})")
+            if ind_verified is not None and bool(ind_verified) != bool(hd_ver.get("producer_reported")):
+                errors.append(
+                    f"{tid}: contradictory persistence evidence: producer_reported={hd_ver.get('producer_reported')!r} "
+                    f"vs independent_verification.verified={ind_verified!r}"
+                )
+            if ind_status == "VERIFIED":
+                if ind_verified is not True or indep_v.get("marker_matched") is not True:
+                    errors.append(f"{tid}: VERIFIED independent persistence requires verified=True and marker_matched=True")
+                if indep_v.get("disk_mutated_from_input") is not True:
+                    errors.append(
+                        f"{tid}: VERIFIED independent persistence requires disk_mutated_from_input=True "
+                        f"(cannot verify unchanged input disk)"
+                    )
+                if indep_v.get("exit_code") != 0 or not isinstance(indep_v.get("stdout"), str) or "AGENT_PERSIST_MARKER_OK" not in indep_v.get("stdout", ""):
+                    errors.append(f"{tid}: VERIFIED independent persistence missing valid debugfs transcript (exit_code=0 + marker stdout)")
+            elif competitive:
+                errors.append(
+                    f"{tid}: strict competitive qualification requires independent_verification.status == 'VERIFIED' "
+                    f"(got {ind_status!r}; cannot pass on unverified/frozen-binary-deleted disk)"
+                )
+
+    # Validate lifecycle_accounting boundaries if present (required in competitive mode)
+    lc = trial.get("lifecycle_accounting")
+    if competitive and not isinstance(lc, dict):
+        errors.append(f"{tid}: competitive COMPLETED trial missing lifecycle_accounting scope breakdown")
+    elif isinstance(lc, dict):
+        for req_scope in (
+            "outer_preparation_and_clone",
+            "producer_subprocess_tree",
+            "outer_independent_verification",
+            "outer_teardown_and_cleanup",
+        ):
+            if not isinstance(lc.get(req_scope), dict):
+                errors.append(f"{tid}: lifecycle_accounting missing scope '{req_scope}'")
+        if lc.get("composite_cost_usd") is not None:
+            errors.append(f"{tid}: lifecycle_accounting.composite_cost_usd must be null")
+        pst = lc.get("producer_subprocess_tree")
+        if isinstance(pst, dict) and pst.get("memory_peak_is_residency_time") is True:
+            errors.append(f"{tid}: lifecycle_accounting.producer_subprocess_tree.memory_peak_is_residency_time must be False")
 
 
 def _validate_placement_and_cleanup(
@@ -475,7 +548,7 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
             _validate_cgroup_and_accounting(trial, tid, errors, competitive=competitive)
             _validate_placement_and_cleanup(trial, tid, errors, competitive=competitive)
             _validate_timing(trial, tid, errors)
-            _validate_verification(trial, tid, errors)
+            _validate_verification(trial, tid, errors, competitive=competitive)
         elif status == "INCOMPLETE_HOLD":
             if competitive:
                 errors.append(f"{tid}: trial marked INCOMPLETE_HOLD ({trial.get('failure_reason')})")
