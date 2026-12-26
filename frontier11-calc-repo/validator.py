@@ -109,6 +109,19 @@ def _validate_pinned_identities(bundle: dict[str, Any], errors: list[str], compe
         if not isinstance(val, str) or not HEX64_RE.match(val):
             errors.append(f"pinned_identities.{key} must be 64-char lowercase hex, got {val!r}")
 
+    instr_commit = ident.get("expensive_instrumentation_commit")
+    if instr_commit is not None:
+        if not isinstance(instr_commit, str) or not HEX40_RE.match(instr_commit):
+            errors.append(f"pinned_identities.expensive_instrumentation_commit invalid: {instr_commit!r}")
+        elif instr_commit == commit:
+            errors.append(
+                "pinned_identities.expensive_instrumentation_commit must be distinct from frozen expensive_commit "
+                "(instrumented executable must never be represented as original frozen executable)"
+            )
+        bin_sha = ident.get("expensive_binary_sha256")
+        if not isinstance(bin_sha, str) or not HEX64_RE.match(bin_sha):
+            errors.append(f"pinned_identities.expensive_binary_sha256 must be 64-char hex when instrumented, got {bin_sha!r}")
+
 
 def _validate_cgroup_and_accounting(
     trial: dict[str, Any],
@@ -275,7 +288,7 @@ def _validate_timing(trial: dict[str, Any], tid: str, errors: list[str]) -> None
             )
 
 
-def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str], competitive: bool = True) -> None:
+def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str], competitive: bool = True, expected_input_disk_sha256: str | None = None) -> None:
     engine = trial.get("engine")
     ver = trial.get("verification")
     if not isinstance(ver, dict):
@@ -364,13 +377,32 @@ def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str], c
                     f"vs independent_verification.verified={ind_verified!r}"
                 )
             if ind_status == "VERIFIED":
+                if indep_v.get("trial_id") != tid:
+                    errors.append(f"{tid}: VERIFIED independent persistence trial_id mismatch: {indep_v.get('trial_id')!r}")
+                if indep_v.get("engine") != engine:
+                    errors.append(f"{tid}: VERIFIED independent persistence engine mismatch: {indep_v.get('engine')!r}")
                 if ind_verified is not True or indep_v.get("marker_matched") is not True:
                     errors.append(f"{tid}: VERIFIED independent persistence requires verified=True and marker_matched=True")
+                d_sha = indep_v.get("disk_sha256")
+                i_sha = indep_v.get("input_disk_sha256")
+                if not isinstance(d_sha, str) or not HEX64_RE.match(d_sha):
+                    errors.append(f"{tid}: VERIFIED independent persistence missing valid 64-hex disk_sha256: {d_sha!r}")
+                if not isinstance(i_sha, str) or not HEX64_RE.match(i_sha):
+                    errors.append(f"{tid}: VERIFIED independent persistence missing valid 64-hex input_disk_sha256: {i_sha!r}")
+                if expected_input_disk_sha256 and i_sha != expected_input_disk_sha256:
+                    errors.append(
+                        f"{tid}: independent_verification.input_disk_sha256={i_sha!r} != pinned agent_ext4_sha256={expected_input_disk_sha256!r}"
+                    )
+                if isinstance(d_sha, str) and isinstance(i_sha, str) and d_sha == i_sha:
+                    errors.append(f"{tid}: independent_verification disk_sha256 equals input_disk_sha256 (unchanged disk)")
                 if indep_v.get("disk_mutated_from_input") is not True:
                     errors.append(
                         f"{tid}: VERIFIED independent persistence requires disk_mutated_from_input=True "
                         f"(cannot verify unchanged input disk)"
                     )
+                cmd_val = indep_v.get("command")
+                if not isinstance(cmd_val, list) or not cmd_val or not any("debugfs" in str(c) for c in cmd_val):
+                    errors.append(f"{tid}: VERIFIED independent persistence missing debugfs command provenance")
                 if indep_v.get("exit_code") != 0 or not isinstance(indep_v.get("stdout"), str) or "AGENT_PERSIST_MARKER_OK" not in indep_v.get("stdout", ""):
                     errors.append(f"{tid}: VERIFIED independent persistence missing valid debugfs transcript (exit_code=0 + marker stdout)")
             elif competitive:
@@ -397,6 +429,23 @@ def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str], c
         pst = lc.get("producer_subprocess_tree")
         if isinstance(pst, dict) and pst.get("memory_peak_is_residency_time") is True:
             errors.append(f"{tid}: lifecycle_accounting.producer_subprocess_tree.memory_peak_is_residency_time must be False")
+        comp = lc.get("accounting_completeness")
+        if isinstance(comp, dict) and comp.get("all_scopes_complete") is True:
+            # Verify no scope actually has null/unavailable measurements
+            for sname in (
+                "outer_preparation_and_clone",
+                "producer_subprocess_tree",
+                "outer_independent_verification",
+                "outer_teardown_and_cleanup",
+            ):
+                sobj = lc.get(sname)
+                if isinstance(sobj, dict):
+                    for fkey in ("wall_ms", "cpu_ms", "io_read_bytes", "io_write_bytes"):
+                        if sobj.get(fkey) is None:
+                            errors.append(
+                                f"{tid}: lifecycle_accounting claims all_scopes_complete=True but {sname}.{fkey} is null/unavailable"
+                            )
+                            break
 
 
 def _validate_placement_and_cleanup(
@@ -548,7 +597,7 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
             _validate_cgroup_and_accounting(trial, tid, errors, competitive=competitive)
             _validate_placement_and_cleanup(trial, tid, errors, competitive=competitive)
             _validate_timing(trial, tid, errors)
-            _validate_verification(trial, tid, errors, competitive=competitive)
+            _validate_verification(trial, tid, errors, competitive=competitive, expected_input_disk_sha256=(bundle.get('pinned_identities') or {}).get('agent_ext4_sha256'))
         elif status == "INCOMPLETE_HOLD":
             if competitive:
                 errors.append(f"{tid}: trial marked INCOMPLETE_HOLD ({trial.get('failure_reason')})")
@@ -603,6 +652,8 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
     if competitive and matched_completed_pairs == 0:
         errors.append("competitive mode has 0 matched completed pairs")
 
+    if bundle.get("session_status") == "FINISHED" and (bundle.get("cleanup_hold_reason") or status_counts.get("INCOMPLETE_HOLD", 0) > 0):
+        errors.append("bundle.session_status cannot be FINISHED when cleanup_hold_reason or INCOMPLETE_HOLD trials exist")
     has_incomplete_hold = status_counts.get("INCOMPLETE_HOLD", 0) > 0 or bundle.get("session_status") == "INCOMPLETE_HOLD"
     valid = len(errors) == 0
     if valid:

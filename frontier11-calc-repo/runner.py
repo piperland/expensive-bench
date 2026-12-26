@@ -85,6 +85,24 @@ def _rusage_children_ms() -> float:
     return (ru.ru_utime + ru.ru_stime) * 1000.0
 
 
+def _checked_delta_ms(start_ms: float, end_ms: float) -> tuple[float | None, str]:
+    """Compute non-negative counter delta without silent clamping or zero substitution."""
+    delta = end_ms - start_ms
+    if delta < 0.0:
+        return None, "INVALID_NEGATIVE_DELTA"
+    return round(delta, 3), "MEASURED"
+
+
+def _checked_delta_int(start_val: int | None, end_val: int | None) -> tuple[int | None, str]:
+    """Compute non-negative integer counter delta without silent clamping."""
+    if start_val is None or end_val is None:
+        return None, "UNAVAILABLE"
+    delta = end_val - start_val
+    if delta < 0:
+        return None, "INVALID_NEGATIVE_DELTA"
+    return delta, "MEASURED"
+
+
 def _read_proc_self_io() -> tuple[int | None, int | None, str]:
     """Read /proc/self/io read_bytes and write_bytes; return UNAVAILABLE on error."""
     try:
@@ -353,7 +371,6 @@ def map_raw_producer_to_trial(
     cgroup_verification: dict[str, Any],
     cgroup_counters: dict[str, Any],
     competitive: bool,
-    runner_post_trial_debugfs_verified: bool | None = None,
     independent_persistence_receipt: dict[str, Any] | None = None,
     lifecycle_accounting: dict[str, Any] | None = None,
     end_to_end_trial_wall_ms: float | None = None,
@@ -511,44 +528,25 @@ def map_raw_producer_to_trial(
         }
         if independent_persistence_receipt is not None:
             indep_ver = independent_persistence_receipt
-        elif runner_post_trial_debugfs_verified is True:
-            indep_ver = {
-                "status": "VERIFIED",
-                "verified": True,
-                "method": "independent_debugfs_cat",
-                "checked_fs_path": "/workspace/final_state.txt",
-                "disk_mutated_from_input": True,
-                "exit_code": 0,
-                "stdout": "AGENT_PERSIST_MARKER_OK\n",
-                "stderr": "",
-                "marker_expected": "AGENT_PERSIST_MARKER_OK",
-                "marker_matched": True,
-            }
-        elif runner_post_trial_debugfs_verified is False:
-            indep_ver = {
-                "status": "FAILED",
-                "verified": False,
-                "method": "independent_debugfs_cat",
-                "checked_fs_path": "/workspace/final_state.txt",
-                "disk_mutated_from_input": None,
-                "exit_code": 1,
-                "stdout": "",
-                "stderr": "runner_post_trial_debugfs_verified=False",
-                "marker_expected": "AGENT_PERSIST_MARKER_OK",
-                "marker_matched": False,
-            }
         else:
             indep_ver = {
+                "trial_id": schedule_item["trial_id"],
+                "engine": engine,
                 "status": "UNAVAILABLE",
                 "verified": None,
                 "method": "independent_debugfs_cat",
-                "checked_fs_path": "/workspace/final_state.txt",
+                "disk_path_checked": None,
+                "disk_sha256": None,
+                "input_disk_sha256": None,
                 "disk_mutated_from_input": None,
+                "checked_fs_path": "/workspace/final_state.txt",
+                "command": None,
                 "exit_code": None,
                 "stdout": None,
                 "stderr": None,
                 "marker_expected": "AGENT_PERSIST_MARKER_OK",
                 "marker_matched": None,
+                "elapsed_ms": None,
             }
         hd_verification = {
             "method": "independent_debugfs_cat_workspace_final_state_txt",
@@ -578,19 +576,26 @@ def map_raw_producer_to_trial(
             indep_ver = independent_persistence_receipt
         else:
             indep_ver = {
+                "trial_id": schedule_item["trial_id"],
+                "engine": engine,
                 "status": "UNAVAILABLE_FROZEN_BINARY",
                 "verified": None,
                 "method": "unavailable_frozen_binary_deletes_work_disk",
-                "checked_fs_path": "/workspace/final_state.txt",
+                "disk_path_checked": None,
+                "disk_sha256": None,
+                "input_disk_sha256": None,
                 "disk_mutated_from_input": None,
+                "checked_fs_path": "/workspace/final_state.txt",
+                "command": None,
                 "exit_code": None,
                 "stdout": None,
                 "stderr": None,
                 "marker_expected": "AGENT_PERSIST_MARKER_OK",
                 "marker_matched": None,
+                "elapsed_ms": None,
                 "limitation": (
                     "Frozen c9398b3f binary deletes its internal work_disk before exit; "
-                    "independent host debugfs verification requires CTO-approved instrumentation "
+                    "independent host debugfs verification requires opt-in instrumentation "
                     "(EXPENSIVE_RETAIN_WORK_DISK)."
                 ),
             }
@@ -666,19 +671,32 @@ def map_raw_producer_to_trial(
             },
             "outer_independent_verification": {
                 "scope": "outer_runner_debugfs_subprocess",
-                "wall_ms": (hd_verification["independent_verification"].get("elapsed_ms") or 0.0),
-                "cpu_ms": None,
-                "io_read_bytes": None,
-                "io_write_bytes": None,
-                "status": hd_verification["independent_verification"].get("status"),
-            },
-            "outer_teardown_and_cleanup": {
-                "scope": "outer_runner_process",
-                "wall_ms": 0.0,
+                "wall_ms": hd_verification["independent_verification"].get("elapsed_ms"),
                 "cpu_ms": None,
                 "io_read_bytes": None,
                 "io_write_bytes": None,
                 "io_status": "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP",
+                "status": hd_verification["independent_verification"].get("status"),
+            },
+            "outer_teardown_and_cleanup": {
+                "scope": "outer_runner_process",
+                "wall_ms": None,
+                "cpu_ms": None,
+                "io_read_bytes": None,
+                "io_write_bytes": None,
+                "io_status": "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP",
+            },
+            "accounting_completeness": {
+                "all_scopes_complete": False,
+                "producer_cgroup_complete": bool(cgroup_counters.get("accounting_complete")),
+                "unmeasured_terms": [
+                    "useful_work_cpu_ms",
+                    "useful_work_io_bytes",
+                    "memory_residency_byte_seconds",
+                    "outer_preparation_memory_peak_bytes",
+                    "outer_independent_verification_io_bytes",
+                    "outer_teardown_io_bytes",
+                ],
             },
             "composite_cost_usd": None,
             "composite_cost_status": "FORBIDDEN_NO_OVERLAPPING_PEAK_PRICING",
@@ -1256,6 +1274,8 @@ def preflight_child_placement(
 def _verify_ext4_debugfs(
     disk_path: Path,
     *,
+    trial_id: str | None = None,
+    engine: str | None = None,
     guest_rel_path: str = "/workspace/final_state.txt",
     input_disk_sha256: str | None = None,
 ) -> dict[str, Any]:
@@ -1264,6 +1284,8 @@ def _verify_ext4_debugfs(
     debugfs = shutil.which("debugfs")
     if not debugfs:
         return {
+            "trial_id": trial_id,
+            "engine": engine,
             "status": "UNAVAILABLE",
             "verified": None,
             "method": "independent_debugfs_cat",
@@ -1282,6 +1304,8 @@ def _verify_ext4_debugfs(
         }
     if not disk_path.is_file():
         return {
+            "trial_id": trial_id,
+            "engine": engine,
             "status": "FAILED",
             "verified": False,
             "method": "independent_debugfs_cat",
@@ -1306,6 +1330,8 @@ def _verify_ext4_debugfs(
     marker_ok = (res.returncode == 0) and (res.stdout.strip() == "AGENT_PERSIST_MARKER_OK")
     verified = bool(marker_ok and (mutated is not False))
     return {
+        "trial_id": trial_id,
+        "engine": engine,
         "status": "VERIFIED" if verified else "FAILED",
         "verified": verified,
         "method": "independent_debugfs_cat",
@@ -1340,6 +1366,7 @@ def run_session(
     trial_timeout_s: int = DEFAULT_TRIAL_TIMEOUT_S,
     session_budget_s: int | None = None,
     upload_reserve_s: int = DEFAULT_UPLOAD_RESERVE_S,
+    expensive_retain_work_disk: bool = False,
     trial_executor: Callable[[dict[str, Any], Path, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute or checkpoint a paired Frontier XI session.
@@ -1531,6 +1558,7 @@ def run_session(
                     tmp_dir = Path(tmp_s)
                     trial_disk = tmp_dir / "input_work.ext4"
                     fc_final_disk = tmp_dir / "fc_final_work.ext4"
+                    exp_final_disk = tmp_dir / "expensive_final_work.ext4"
                     fc_report_path = tmp_dir / "fc_report.json"
 
                     t_clone = time.monotonic()
@@ -1539,12 +1567,14 @@ def run_session(
                     shutil.copyfile(agent_ext4, trial_disk)
                     trial_disk.chmod(0o644)
                     disk_clone_ms = (time.monotonic() - t_clone) * 1000.0
-                    clone_cpu_ms = round(max(0.0, _rusage_self_ms() - clone_cpu_0), 3)
+                    clone_cpu_ms, clone_cpu_status = _checked_delta_ms(clone_cpu_0, _rusage_self_ms())
                     clone_io_r1, clone_io_w1, clone_io_src1 = _read_proc_self_io()
                     if clone_io_src0 == "PROC_SELF_IO" and clone_io_src1 == "PROC_SELF_IO":
-                        clone_io_read = max(0, (clone_io_r1 or 0) - (clone_io_r0 or 0))
-                        clone_io_write = max(0, (clone_io_w1 or 0) - (clone_io_w0 or 0))
-                        clone_io_status = "PROC_SELF_IO_DELTA"
+                        clone_io_read, r_st = _checked_delta_int(clone_io_r0, clone_io_r1)
+                        clone_io_write, w_st = _checked_delta_int(clone_io_w0, clone_io_w1)
+                        clone_io_status = (
+                            "PROC_SELF_IO_DELTA" if (r_st == "MEASURED" and w_st == "MEASURED") else "INVALID_NEGATIVE_DELTA"
+                        )
                     else:
                         clone_io_read, clone_io_write, clone_io_status = None, None, "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP"
 
@@ -1554,6 +1584,8 @@ def run_session(
                         env["EXPENSIVE_TEST_KERNEL"] = str(kernel_path)
                         env["EXPENSIVE_TEST_INITRAMFS"] = str(initramfs_path)
                         env["EXPENSIVE_AGENT_DISK"] = str(trial_disk)
+                        if expensive_retain_work_disk:
+                            env["EXPENSIVE_RETAIN_WORK_DISK"] = str(exp_final_disk)
                         cmd = [str(expensive_bin)]
                     else:
                         assert firecracker_script and firecracker_bin and kernel_path and initramfs_path
@@ -1648,24 +1680,35 @@ def run_session(
                     if item["engine"] == "firecracker":
                         indep_receipt = _verify_ext4_debugfs(
                             fc_final_disk,
+                            trial_id=tid,
+                            engine="firecracker",
                             guest_rel_path="/workspace/final_state.txt",
                             input_disk_sha256=pinned_identities.get("agent_ext4_sha256"),
                         )
+                        ver_cpu_ms, ver_cpu_status = _checked_delta_ms(ver_cpu_0, _rusage_children_ms())
+                    elif expensive_retain_work_disk:
+                        indep_receipt = _verify_ext4_debugfs(
+                            exp_final_disk,
+                            trial_id=tid,
+                            engine="expensive",
+                            guest_rel_path="/workspace/final_state.txt",
+                            input_disk_sha256=pinned_identities.get("agent_ext4_sha256"),
+                        )
+                        ver_cpu_ms, ver_cpu_status = _checked_delta_ms(ver_cpu_0, _rusage_children_ms())
                     else:
                         indep_receipt = None
-                    ver_cpu_ms = round(max(0.0, _rusage_children_ms() - ver_cpu_0), 3) if item["engine"] == "firecracker" else None
+                        ver_cpu_ms, ver_cpu_status = None, "UNAVAILABLE_FROZEN_BINARY"
 
                     t_tear = time.monotonic()
                     tear_cpu_0 = _rusage_self_ms()
-                    # Explicit teardown measurement before TemporaryDirectory exits
-                    for p_rm in (fc_final_disk, trial_disk):
+                    for p_rm in (fc_final_disk, exp_final_disk, trial_disk):
                         try:
                             if p_rm.exists():
                                 p_rm.unlink()
                         except OSError:
                             pass
                     outer_teardown_ms = round((time.monotonic() - t_tear) * 1000.0, 3)
-                    tear_cpu_ms = round(max(0.0, _rusage_self_ms() - tear_cpu_0), 3)
+                    tear_cpu_ms, tear_cpu_status = _checked_delta_ms(tear_cpu_0, _rusage_self_ms())
                     end_to_end_trial_wall_ms = round((time.monotonic() - t_trial_start) * 1000.0, 3)
 
                     lifecycle_acct = {
@@ -1673,6 +1716,7 @@ def run_session(
                             "scope": "outer_runner_process",
                             "wall_ms": round(disk_clone_ms, 3),
                             "cpu_ms": clone_cpu_ms,
+                            "cpu_status": clone_cpu_status,
                             "io_read_bytes": clone_io_read,
                             "io_write_bytes": clone_io_write,
                             "io_status": clone_io_status,
@@ -1695,19 +1739,34 @@ def run_session(
                         },
                         "outer_independent_verification": {
                             "scope": "outer_runner_debugfs_subprocess",
-                            "wall_ms": indep_receipt["elapsed_ms"] if indep_receipt else 0.0,
+                            "wall_ms": indep_receipt["elapsed_ms"] if indep_receipt else None,
                             "cpu_ms": ver_cpu_ms,
+                            "cpu_status": ver_cpu_status,
                             "io_read_bytes": None,
                             "io_write_bytes": None,
+                            "io_status": "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP",
                             "status": indep_receipt["status"] if indep_receipt else "UNAVAILABLE_FROZEN_BINARY",
                         },
                         "outer_teardown_and_cleanup": {
                             "scope": "outer_runner_process",
                             "wall_ms": round(outer_teardown_ms + float(cleanup_info.get("cleanup_elapsed_ms") or 0.0), 3),
                             "cpu_ms": tear_cpu_ms,
+                            "cpu_status": tear_cpu_status,
                             "io_read_bytes": None,
                             "io_write_bytes": None,
                             "io_status": "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP",
+                        },
+                        "accounting_completeness": {
+                            "all_scopes_complete": False,
+                            "producer_cgroup_complete": bool(cg_counters.get("accounting_complete")),
+                            "unmeasured_terms": [
+                                "useful_work_cpu_ms",
+                                "useful_work_io_bytes",
+                                "memory_residency_byte_seconds",
+                                "outer_preparation_memory_peak_bytes",
+                                "outer_independent_verification_io_bytes",
+                                "outer_teardown_io_bytes",
+                            ],
                         },
                         "composite_cost_usd": None,
                         "composite_cost_status": "FORBIDDEN_NO_OVERLAPPING_PEAK_PRICING",
@@ -1754,10 +1813,13 @@ def run_session(
                         stopped_early_status = "INCOMPLETE_HOLD"
                     elif not cleanup_info.get("cleanup_confirmed"):
                         trial_record["trial_execution_state"] = "EXECUTED"
-                        bundle["cleanup_hold_reason"] = (
+                        hold_msg = (
                             f"TRIAL_CLEANUP_NOT_CONFIRMED: {tid} remaining_pids={cleanup_info.get('remaining_pids')} "
                             f"read_error={cleanup_info.get('cgroup_read_error')}"
                         )
+                        trial_record["status"] = "INCOMPLETE_HOLD"
+                        trial_record["failure_reason"] = hold_msg
+                        bundle["cleanup_hold_reason"] = hold_msg
                         stopped_early_status = "INCOMPLETE_HOLD"
                     else:
                         trial_record["trial_execution_state"] = "EXECUTED"

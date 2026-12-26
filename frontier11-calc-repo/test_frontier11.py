@@ -147,6 +147,8 @@ def make_valid_bundle(pairs: int = 15) -> dict:
     for item in schedule:
         raw = make_raw_producer(item["engine"])
         indep = {
+            "trial_id": item["trial_id"],
+            "engine": item["engine"],
             "status": "VERIFIED",
             "verified": True,
             "method": "independent_debugfs_cat",
@@ -1016,6 +1018,8 @@ class TestFrontier11V2(unittest.TestCase):
         for item in schedule:
             raw = make_raw_producer(item["engine"])
             indep = None if item["engine"] == "expensive" else {
+                "trial_id": item["trial_id"],
+                "engine": item["engine"],
                 "status": "VERIFIED",
                 "verified": True,
                 "method": "independent_debugfs_cat",
@@ -1133,6 +1137,95 @@ class TestFrontier11V2(unittest.TestCase):
         self.assertEqual(res["medians"]["expensive"]["useful_work_wall_ms"], 494.0)
         self.assertEqual(res["medians"]["firecracker"]["useful_work_wall_ms"], 494.0)
         self.assertEqual(res["medians"]["expensive"]["trial_host_cpu_ms"], 412.5)
+
+    def test_38_producer_assertion_alone_cannot_establish_independent_persistence(self) -> None:
+        # map_raw_producer_to_trial no longer accepts a boolean synthesis shim
+        import inspect
+
+        sig = inspect.signature(map_raw_producer_to_trial)
+        self.assertNotIn("runner_post_trial_debugfs_verified", sig.parameters)
+
+        # Even if producer_reported=True, omitting independent_persistence_receipt yields UNAVAILABLE
+        item = build_schedule(1)[1]  # firecracker
+        raw = make_raw_producer("firecracker")
+        rec = map_raw_producer_to_trial(
+            item,
+            raw,
+            exit_code=0,
+            timed_out=False,
+            disk_clone_ms=5.0,
+            runner_subprocess_wall_ms=raw["total_wall_ms"] + 5.0,
+            cgroup_verification=make_valid_cgroup_verification(item["trial_id"]),
+            cgroup_counters=make_valid_cgroup_counters(),
+            competitive=True,
+        )
+        ind = rec["verification"]["host_disk_persistence_verification"]["independent_verification"]
+        self.assertEqual(ind["status"], "UNAVAILABLE")
+        self.assertIsNone(ind["verified"])
+
+        # Cross-trial receipt forgery (wrong trial_id) must be rejected by validator
+        b = make_valid_bundle(15)
+        b["trials"][0]["verification"]["host_disk_persistence_verification"]["independent_verification"]["trial_id"] = "pair_99_forged"
+        r = validate_bundle(b, competitive=True)
+        self.assertFalse(r["valid"])
+        self.assertTrue(any("trial_id mismatch" in e for e in r["errors"]))
+
+    def test_39_incomplete_resource_measurements_cannot_claim_complete_accounting(self) -> None:
+        from runner import _checked_delta_ms, _checked_delta_int
+
+        # Negative counter deltas must never be clamped to 0
+        val_ms, st_ms = _checked_delta_ms(100.0, 95.0)
+        self.assertIsNone(val_ms)
+        self.assertEqual(st_ms, "INVALID_NEGATIVE_DELTA")
+        val_int, st_int = _checked_delta_int(500, 400)
+        self.assertIsNone(val_int)
+        self.assertEqual(st_int, "INVALID_NEGATIVE_DELTA")
+
+        # Claiming all_scopes_complete=True while any scope has null counters must fail validation
+        b = make_valid_bundle(15)
+        b["trials"][0]["lifecycle_accounting"]["accounting_completeness"]["all_scopes_complete"] = True
+        r = validate_bundle(b, competitive=True)
+        self.assertFalse(r["valid"])
+        self.assertTrue(any("claims all_scopes_complete=True" in e for e in r["errors"]))
+
+    def test_40_cleanup_failure_cannot_produce_finished_terminal_receipt(self) -> None:
+        b = make_valid_bundle(15)
+        b["session_status"] = "FINISHED"
+        b["cleanup_hold_reason"] = "TRIAL_CLEANUP_NOT_CONFIRMED: pair_01"
+        r = validate_bundle(b, competitive=True)
+        self.assertFalse(r["valid"])
+        self.assertTrue(any("session_status cannot be FINISHED" in e for e in r["errors"]))
+
+    def test_41_instrumented_binary_identity_must_not_alias_frozen_commit(self) -> None:
+        b = make_valid_bundle(15)
+        b["pinned_identities"] = dict(PINNED_IDENTITIES)
+        # Aliasing frozen commit must fail
+        b["pinned_identities"]["expensive_instrumentation_commit"] = PINNED_IDENTITIES["expensive_commit"]
+        b["pinned_identities"]["expensive_binary_sha256"] = "aa" * 32
+        r_bad = validate_bundle(b, competitive=True)
+        self.assertFalse(r_bad["valid"])
+        self.assertTrue(any("must be distinct from frozen expensive_commit" in e for e in r_bad["errors"]))
+
+        # Distinct instrumentation commit + 64-hex binary digest passes
+        b["pinned_identities"]["expensive_instrumentation_commit"] = "99" * 20
+        r_ok = validate_bundle(b, competitive=True)
+        self.assertTrue(r_ok["valid"], r_ok["errors"])
+
+    def test_42_historical_reproducer_rejects_incomplete_or_altered_evidence(self) -> None:
+        from reproduce_medians import compute_medians_from_bundle
+
+        # Missing 1 trial (29 instead of 30) must be rejected
+        b_short = make_valid_bundle(15)
+        b_short["trials"].pop()
+        r_short = compute_medians_from_bundle(b_short, verify_v51_authoritative=False)
+        self.assertFalse(r_short["valid"])
+        self.assertTrue(any("expected exactly 30 trials" in e for e in r_short["errors"]))
+
+        # Authoritative v5.1 median check rejects synthetic non-matching medians
+        b_syn = make_valid_bundle(15)
+        r_syn = compute_medians_from_bundle(b_syn, verify_v51_authoritative=True)
+        self.assertFalse(r_syn["valid"])
+        self.assertTrue(any("useful_work_wall_ms" in e for e in r_syn["errors"]))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
