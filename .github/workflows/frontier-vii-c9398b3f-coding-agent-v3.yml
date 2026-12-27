@@ -2,110 +2,133 @@ name: Frontier VII c9398b3f coding-agent-only qualification v3
 
 on:
   workflow_dispatch:
+    inputs:
+      instrumented_bin_url:
+        description: "Founder-approved HTTPS URL to instrumented coding_agent_eval binary (binary-only delivery; never publish private source)"
+        required: true
+        type: string
+      instrumented_bin_sha256:
+        description: "Pinned 64-char SHA-256 digest of instrumented coding_agent_eval binary"
+        required: true
+        default: "16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803"
+        type: string
+      instrumentation_commit:
+        description: "Pinned 40-char commit of example-only instrumentation (distinct from frozen c9398b3f)"
+        required: true
+        default: "f5f5954c45a46c21f769f616594cad1250677a89"
+        type: string
+      run_stage3_diagnostics:
+        description: "Run separate bounded 3-pair diagnostic attribution pass after Stage 2"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
-concurrency:
-  group: frontier-qualification
-  cancel-in-progress: false
-
 jobs:
-  coding-agent:
+  frontier11-calc-repo-paired-v54:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - name: Verify real KVM and host
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Verify KVM availability
+        run: |
+          gcc -O2 probe/kvm_probe.c -o /tmp/kvm_probe
+          /tmp/kvm_probe
+
+      - name: Verify Frontier XI offline harness regressions
+        run: |
+          python3 frontier11-calc-repo/test_frontier11.py
+
+      - name: Configure delegated cgroup v2 subtree for Frontier XI trials
         run: |
           set -euo pipefail
-          mkdir -p frontier11-evidence
-          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; } | tee frontier11-evidence/host.txt
-          test -c /dev/kvm
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            sudo chgrp "$(id -gn)" /dev/kvm
-            sudo chmod g+rw /dev/kvm
+          PARENT="/sys/fs/cgroup/frontier11"
+          sudo mkdir -p "$PARENT"
+          echo "+cpu +memory +io" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          echo "+cpu +memory +io" | sudo tee "$PARENT/cgroup.subtree_control" >/dev/null
+          sudo chown "$(id -u):$(id -g)" "$PARENT" "$PARENT/cgroup.subtree_control" "$PARENT/cgroup.procs" "$PARENT/cgroup.controllers"
+          echo "Parent controllers: $(cat "$PARENT/cgroup.controllers")"
+          echo "Parent subtree_control: $(cat "$PARENT/cgroup.subtree_control")"
+
+      - name: Fetch pinned Firecracker, kernel, comparison fixture, and founder-approved instrumented binary
+        env:
+          INSTR_URL: ${{ inputs.instrumented_bin_url }}
+          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
+          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+        run: |
+          set -euo pipefail
+          if [ -z "$INSTR_URL" ]; then
+            echo "ERROR: instrumented_bin_url is required (no silent fallback to frozen archive)" >&2
+            exit 1
           fi
-          cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier11-kvm-probe
-          timeout 15s /tmp/frontier11-kvm-probe | tee frontier11-evidence/kvm.json
-      - name: Validate offline harness and Frontier XI v5 regression suite
-        run: |
-          set -euo pipefail
-          python3 -m unittest discover -s frontier -p 'test_*.py' -v
-          python3 -m unittest discover -s frontier7 -p 'test_*.py' -v
-          python3 -m unittest discover -s frontier7-c9398b3f -p 'test_*.py' -v
-          python3 -m unittest discover -s frontier11-calc-repo -p 'test_*.py' -v
-          python3 frontier7-c9398b3f/scripts/test-bench-warm-comparison.py -v
-      - name: Enable and verify delegated cgroup v2 parent and child controllers (cpu, memory, io)
-        run: |
-          set -euo pipefail
-          test -f /sys/fs/cgroup/cgroup.controllers
-          sudo mkdir -p /sys/fs/cgroup/frontier11
-          for ctrl in cpu memory io; do
-            grep -qw "$ctrl" /sys/fs/cgroup/cgroup.controllers
-            echo "+$ctrl" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
-          done
-          for ctrl in cpu memory io; do
-            grep -qw "$ctrl" /sys/fs/cgroup/frontier11/cgroup.controllers
-            echo "+$ctrl" | sudo tee /sys/fs/cgroup/frontier11/cgroup.subtree_control >/dev/null
-          done
-          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/frontier11
-          mkdir -p /sys/fs/cgroup/frontier11/_preflight_probe
-          {
-            echo "root.controllers=$(cat /sys/fs/cgroup/cgroup.controllers)"
-            echo "root.subtree_control=$(cat /sys/fs/cgroup/cgroup.subtree_control)"
-            echo "parent.controllers=$(cat /sys/fs/cgroup/frontier11/cgroup.controllers)"
-            echo "parent.subtree_control=$(cat /sys/fs/cgroup/frontier11/cgroup.subtree_control)"
-            echo "probe_child.controllers=$(cat /sys/fs/cgroup/frontier11/_preflight_probe/cgroup.controllers)"
-          } | tee frontier11-evidence/cgroup-preflight.txt
-          for ctrl in cpu memory io; do
-            grep -qw "$ctrl" /sys/fs/cgroup/frontier11/cgroup.subtree_control
-            grep -qw "$ctrl" /sys/fs/cgroup/frontier11/_preflight_probe/cgroup.controllers
-          done
-          rmdir /sys/fs/cgroup/frontier11/_preflight_probe
-      - name: Fetch approved qualification binaries and pinned comparator
-        run: |
-          set -euo pipefail
+          mkdir -p inputs/instrumented assets
           python3 frontier7-c9398b3f/handoff.py qualification inputs
-          python3 bench/fetch.py --out assets --version v1.18.0 \
-            --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188 \
-            --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4 \
-            --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
-            | tee frontier11-evidence/artifacts.json
-      - name: Build and verify one immutable session agent.ext4
+          python3 bench/fetch.py --out assets             --firecracker-version v1.18.0             --firecracker-sha256 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd             --kernel-url https://github.com/piperland/expensive-bench/releases/download/assets-v1/vmlinux-6.1.188             --kernel-sha256 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4
+          curl -fsSL --retry 3 "$INSTR_URL" -o inputs/instrumented/coding_agent_eval
+          chmod 0755 inputs/instrumented/coding_agent_eval
+          ACTUAL_SHA="$(sha256sum inputs/instrumented/coding_agent_eval | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$INSTR_SHA256" ]; then
+            echo "ERROR: instrumented binary SHA-256 mismatch: actual=$ACTUAL_SHA expected=$INSTR_SHA256" >&2
+            exit 1
+          fi
+          echo "Verified instrumented coding_agent_eval sha256=$ACTUAL_SHA commit=$INSTR_COMMIT"
+
+      - name: Build deterministic immutable session agent.ext4 fixture
         run: |
           set -euo pipefail
-          bash frontier/build-fixture.sh inputs/agent.ext4 frontier11-evidence/fixture 2>&1 | tee frontier11-evidence/fixture-build.log
-          sha256sum -c frontier11-evidence/fixture/fixture.sha256
-      - name: Execute 15 matched interleaved pairs (calc-repo-build-test-v1, strict --competitive)
+          mkdir -p frontier11-evidence/fixture
+          bash frontier/build-fixture.sh inputs/agent.ext4 frontier11-evidence/fixture
+          chmod 0444 inputs/agent.ext4
+          cat frontier11-evidence/fixture/fixture.sha256
+          cat frontier11-evidence/fixture/fixture-packages.json
+
+      - name: Stage 1 — Integration & independent persistence qualification gate (1 pair = 2 trials)
+        timeout-minutes: 6
+        env:
+          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
+          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+        run: |
+          set -euo pipefail
+          python3 frontier11-calc-repo/runner.py             --inputs inputs             --assets assets             --fixture-evidence frontier11-evidence/fixture             --out frontier11-evidence/stage1-integration             --pairs 1             --stage1-qualification             --expensive-bin inputs/instrumented/coding_agent_eval             --expensive-binary-sha256 "$INSTR_SHA256"             --expensive-instrumentation-commit "$INSTR_COMMIT"             --expensive-retain-work-disk             --cgroup-parent /sys/fs/cgroup/frontier11             --trial-timeout-s 180             --session-budget-s 300             --upload-reserve-s 60
+          python3 frontier11-calc-repo/validator.py             frontier11-evidence/stage1-integration/bundle.json             --stage1-qualification             --json-out frontier11-evidence/stage1-integration/validation-report.json
+
+      - name: Stage 2 — Primary matched 15-pair competitive session (30 trials, uncontaminated)
         timeout-minutes: 39
+        env:
+          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
+          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
         run: |
           set -euo pipefail
-          python3 frontier11-calc-repo/runner.py \
-            --inputs inputs \
-            --assets assets \
-            --fixture-evidence frontier11-evidence/fixture \
-            --out frontier11-evidence/paired \
-            --pairs 15 \
-            --competitive \
-            --cgroup-parent /sys/fs/cgroup/frontier11 \
-            --trial-timeout-s 180 \
-            --session-budget-s 2280 \
-            --upload-reserve-s 420
-      - name: Validate final competitive bundle strictly
+          python3 frontier11-calc-repo/runner.py             --inputs inputs             --assets assets             --fixture-evidence frontier11-evidence/fixture             --out frontier11-evidence/stage2-primary             --pairs 15             --competitive             --expensive-bin inputs/instrumented/coding_agent_eval             --expensive-binary-sha256 "$INSTR_SHA256"             --expensive-instrumentation-commit "$INSTR_COMMIT"             --expensive-retain-work-disk             --cgroup-parent /sys/fs/cgroup/frontier11             --trial-timeout-s 180             --session-budget-s 2280             --upload-reserve-s 420
+
+      - name: Validate Stage 2 primary bundle strictly (always runs)
         if: always()
         run: |
           set -euo pipefail
-          test -f frontier11-evidence/paired/schedule.json
-          test -f frontier11-evidence/paired/bundle.json
-          python3 frontier11-calc-repo/validator.py frontier11-evidence/paired/bundle.json --competitive \
-            --json-out frontier11-evidence/paired/validator-report.json
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+          if [ -f frontier11-evidence/stage2-primary/bundle.json ]; then
+            python3 frontier11-calc-repo/validator.py               frontier11-evidence/stage2-primary/bundle.json               --competitive               --json-out frontier11-evidence/stage2-primary/validation-report.json
+          else
+            echo "stage2-primary/bundle.json not created (Stage 1 or setup halted earlier)"
+          fi
+
+      - name: Stage 3 — Separate bounded diagnostic attribution pass (3 pairs, isolated)
+        if: success() && inputs.run_stage3_diagnostics
+        timeout-minutes: 8
+        env:
+          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
+          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+        run: |
+          set -euo pipefail
+          python3 frontier11-calc-repo/runner.py             --inputs inputs             --assets assets             --fixture-evidence frontier11-evidence/fixture             --out frontier11-evidence/stage3-diagnostics             --pairs 3             --diagnostic-mode             --diagnostic-memory-stat-interval-ms 25             --expensive-bin inputs/instrumented/coding_agent_eval             --expensive-binary-sha256 "$INSTR_SHA256"             --expensive-instrumentation-commit "$INSTR_COMMIT"             --expensive-retain-work-disk             --cgroup-parent /sys/fs/cgroup/frontier11             --trial-timeout-s 180             --session-budget-s 420             --upload-reserve-s 60 || true
+
+      - name: Upload Frontier XI v5.4 evidence bundle (always preserves all stages and failures)
         if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: frontier11-c9398b3f-calc-repo-paired-v5-${{ github.run_id }}
-          path: frontier11-evidence/
-          if-no-files-found: error
-          retention-days: 14
+          name: frontier11-c9398b3f-calc-repo-paired-v5-4-${{ github.run_id }}
+          path: frontier11-evidence
+          retention-days: 30

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from runner import (  # noqa: E402
+    main as runner_main,
+    resolve_expensive_executable,
     _live_pgroup_pids_strict,
     _place_pid_in_cgroup,
     _proc_cgroup_matches,
@@ -1226,6 +1230,539 @@ class TestFrontier11V2(unittest.TestCase):
         r_syn = compute_medians_from_bundle(b_syn, verify_v51_authoritative=True)
         self.assertFalse(r_syn["valid"])
         self.assertTrue(any("useful_work_wall_ms" in e for e in r_syn["errors"]))
+
+
+    def _build_cli_fixture_tree(
+        self,
+        root: Path,
+        *,
+        expensive_script_body: str,
+        fc_script_body: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a minimal verified inputs/assets/fixture tree for real runner.main() CLI tests."""
+        import hashlib
+        import stat
+        import sys
+        sys.path.insert(0, str(SCRIPT_DIR.parent / "frontier7-c9398b3f"))
+        from handoff import CFG  # noqa: E402
+
+        inp = root / "inputs"
+        assets = root / "assets"
+        fix_ev = root / "fixture-ev"
+        out = root / "out"
+        comp_dir = inp / "comparison-v1"
+        for d in (inp, assets, fix_ev, comp_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        kernel = assets / "vmlinux"
+        kernel.write_bytes(b"fake-kernel-for-cli-test")
+        fc_bin = assets / "firecracker"
+        fc_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+        fc_bin.chmod(0o755)
+
+        initramfs = comp_dir / "comparison-initramfs-v1.cpio.gz"
+        initramfs.write_bytes(b"fake-initramfs-for-cli-test")
+
+        agent_disk = inp / "agent.ext4"
+        agent_disk.write_bytes(b"BASE_AGENT_DISK_BYTES_V54" * 64)
+        agent_sha = hashlib.sha256(agent_disk.read_bytes()).hexdigest()
+        (fix_ev / "fixture.sha256").write_text(f"{agent_sha}  agent.ext4\n", encoding="utf-8")
+        (fix_ev / "fixture-packages.json").write_text(
+            json.dumps({"repo_sha256": "cae30af3c43682231e26730a1f99ff5158e34ee07c3cc1468886e1373c24c693"}),
+            encoding="utf-8",
+        )
+
+        exp_bin = root / "instrumented_coding_agent_eval"
+        exp_bin.write_text(expensive_script_body, encoding="utf-8")
+        exp_bin.chmod(exp_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        exp_sha = hashlib.sha256(exp_bin.read_bytes()).hexdigest()
+
+        return {
+            "inp": inp,
+            "assets": assets,
+            "fix_ev": fix_ev,
+            "out": out,
+            "exp_bin": exp_bin,
+            "exp_sha": exp_sha,
+            "agent_sha": agent_sha,
+            "frozen_commit": CFG["engine_commit"],
+            "instr_commit": "f5f5954c45a46c21f769f616594cad1250677a89",
+        }
+
+    def test_43_cli_main_end_to_end_instrumented_executable_binding_and_retention(self) -> None:
+        """Real CLI runner.main() test proving intended binary, digest, commit, and EXPENSIVE_RETAIN_WORK_DISK reach trial."""
+        import runner as runner_mod
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe_log = root / "expensive_invocations.jsonl"
+            def _scale_raw(raw: dict[str, Any], factor: float = 0.01) -> dict[str, Any]:
+                r = copy.deepcopy(raw)
+                for k, v in list(r.items()):
+                    if k.endswith("_ms") and isinstance(v, (int, float)):
+                        r[k] = round(v * factor, 3)
+                for s in r.get("steps", []):
+                    if isinstance(s.get("elapsed_ms"), (int, float)):
+                        s["elapsed_ms"] = round(s["elapsed_ms"] * factor, 3)
+                return r
+
+            raw_exp = _scale_raw(make_raw_producer("expensive"))
+            raw_fc = _scale_raw(make_raw_producer("firecracker"))
+
+            exp_script = f"""#!/usr/bin/env python3
+import json, os, pathlib, shutil
+retain = os.environ.get("EXPENSIVE_RETAIN_WORK_DISK")
+inp_disk = os.environ.get("EXPENSIVE_AGENT_DISK")
+with open({str(probe_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"retain": retain, "inp_disk": inp_disk}}) + "\\n")
+if retain and inp_disk:
+    shutil.copyfile(inp_disk, retain)
+    with open(retain, "ab") as rf:
+        rf.write(b"\\nAGENT_PERSIST_MARKER_OK\\n")
+print({repr(json.dumps(raw_exp))})
+"""
+            fx = self._build_cli_fixture_tree(root, expensive_script_body=exp_script)
+
+            # Fake cgroup parent directory
+            cg_parent = root / "cg_parent"
+            cg_parent.mkdir()
+            (cg_parent / "cgroup.controllers").write_text("cpu memory io\n", encoding="utf-8")
+            (cg_parent / "cgroup.subtree_control").write_text("cpu memory io\n", encoding="utf-8")
+
+            def fake_prepare_trial_cgroup(parent: Path, tid: str) -> dict[str, Any]:
+                cdir = parent / tid
+                cdir.mkdir(parents=True, exist_ok=True)
+                (cdir / "cgroup.controllers").write_text("cpu memory io\n", encoding="utf-8")
+                (cdir / "cgroup.procs").write_text("", encoding="utf-8")
+                (cdir / "cpu.stat").write_text("usage_usec 120000\nuser_usec 80000\nsystem_usec 40000\n", encoding="utf-8")
+                (cdir / "memory.peak").write_text("104857600\n", encoding="utf-8")
+                (cdir / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
+                (cdir / "io.stat").write_text("8:0 rbytes=4096 wbytes=8192 rios=1 wios=1\n", encoding="utf-8")
+                return {
+                    "parent_path": str(parent),
+                    "child_path": str(cdir),
+                    "required_controllers": ["cpu", "memory", "io"],
+                    "parent_controllers": ["cpu", "memory", "io"],
+                    "parent_subtree_control": ["cpu", "memory", "io"],
+                    "child_controllers": ["cpu", "memory", "io"],
+                    "missing_controllers": [],
+                    "parent_verified": True,
+                    "child_verified": True,
+                    "verified": True,
+                }
+
+            def fake_place(pid, child_cgroup, **_kw):
+                return {
+                    "placed": True,
+                    "method": "direct_write",
+                    "direct_errno": None,
+                    "direct_errno_name": None,
+                    "final_errno": None,
+                    "final_errno_name": None,
+                    "error_detail": None,
+                    "in_cgroup_procs": True,
+                    "proc_cgroup_match": True,
+                    "placement_elapsed_ms": 0.4,
+                }
+
+            def fake_verify_debugfs(disk_path: Path, *, trial_id=None, engine=None, guest_rel_path="/workspace/final_state.txt", input_disk_sha256=None):
+                if not disk_path.is_file():
+                    return {
+                        "trial_id": trial_id,
+                        "engine": engine,
+                        "status": "FAILED",
+                        "verified": False,
+                        "method": "independent_debugfs_cat",
+                        "disk_path_checked": str(disk_path),
+                        "disk_sha256": None,
+                        "input_disk_sha256": input_disk_sha256,
+                        "disk_mutated_from_input": None,
+                        "checked_fs_path": guest_rel_path,
+                        "command": ["debugfs", "-R", f"cat {guest_rel_path}", str(disk_path)],
+                        "exit_code": None,
+                        "stdout": "",
+                        "stderr": f"final working disk missing: {disk_path}",
+                        "marker_expected": "AGENT_PERSIST_MARKER_OK",
+                        "marker_matched": False,
+                        "elapsed_ms": 0.5,
+                    }
+                d_sha = runner_mod.sha256_file(disk_path)
+                mutated = d_sha != input_disk_sha256
+                has_marker = b"AGENT_PERSIST_MARKER_OK" in disk_path.read_bytes()
+                ok = bool(mutated and has_marker)
+                return {
+                    "trial_id": trial_id,
+                    "engine": engine,
+                    "status": "VERIFIED" if ok else "FAILED",
+                    "verified": ok,
+                    "method": "independent_debugfs_cat",
+                    "disk_path_checked": str(disk_path),
+                    "disk_sha256": d_sha,
+                    "input_disk_sha256": input_disk_sha256,
+                    "disk_mutated_from_input": mutated,
+                    "checked_fs_path": guest_rel_path,
+                    "command": ["debugfs", "-R", f"cat {guest_rel_path}", str(disk_path)],
+                    "exit_code": 0 if ok else 1,
+                    "stdout": "AGENT_PERSIST_MARKER_OK\n" if ok else "",
+                    "stderr": "",
+                    "marker_expected": "AGENT_PERSIST_MARKER_OK",
+                    "marker_matched": has_marker,
+                    "elapsed_ms": 1.2,
+                }
+
+            # Stub Firecracker wrapper script in temp dir
+            fc_wrapper = root / "fake_fc_wrapper.py"
+            fc_wrapper.write_text(
+                f"""#!/usr/bin/env python3
+import argparse, json, pathlib, shutil
+p = argparse.ArgumentParser()
+p.add_argument("--firecracker-bin")
+p.add_argument("--kernel")
+p.add_argument("--initramfs")
+p.add_argument("--disk")
+p.add_argument("--output")
+p.add_argument("--retain-work-disk")
+a = p.parse_args()
+shutil.copyfile(a.disk, a.retain_work_disk)
+with open(a.retain_work_disk, "ab") as rf:
+    rf.write(b"\\nAGENT_PERSIST_MARKER_OK\\n")
+pathlib.Path(a.output).write_text({repr(json.dumps(raw_fc))}, encoding="utf-8")
+""",
+                encoding="utf-8",
+            )
+
+            import handoff as handoff_mod
+
+            with (
+                mock.patch.object(handoff_mod, "checked", return_value=None),
+                mock.patch.object(runner_mod, "prepare_trial_cgroup", side_effect=fake_prepare_trial_cgroup),
+                mock.patch.object(runner_mod, "_place_pid_in_cgroup", side_effect=fake_place),
+                mock.patch.object(runner_mod, "_verify_ext4_debugfs", side_effect=fake_verify_debugfs),
+                mock.patch.object(runner_mod, "F7_DIR", root),
+            ):
+                (root / "scripts").mkdir(exist_ok=True)
+                shutil.copyfile(fc_wrapper, root / "scripts" / "run-coding-agent-firecracker-v3.py")
+                rc = runner_main(
+                    [
+                        "--inputs", str(fx["inp"]),
+                        "--assets", str(fx["assets"]),
+                        "--fixture-evidence", str(fx["fix_ev"]),
+                        "--out", str(fx["out"]),
+                        "--pairs", "1",
+                        "--stage1-qualification",
+                        "--expensive-bin", str(fx["exp_bin"]),
+                        "--expensive-binary-sha256", fx["exp_sha"],
+                        "--expensive-instrumentation-commit", fx["instr_commit"],
+                        "--expensive-retain-work-disk",
+                        "--cgroup-parent", str(cg_parent),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            # Confirm real executable was actually invoked with EXPENSIVE_RETAIN_WORK_DISK set
+            invocations = [json.loads(line) for line in probe_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(invocations), 1)
+            self.assertTrue(invocations[0]["retain"], "EXPENSIVE_RETAIN_WORK_DISK must be passed to actual binary")
+
+            bundle = json.loads((fx["out"] / "bundle.json").read_text(encoding="utf-8"))
+            summary = json.loads((fx["out"] / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["verdict"], "STAGE1_INTEGRATION_QUALIFIED")
+            self.assertTrue(summary["valid"], summary["errors"])
+            self.assertEqual(bundle["pinned_identities"]["expensive_binary_sha256"], fx["exp_sha"])
+            self.assertEqual(bundle["pinned_identities"]["expensive_instrumentation_commit"], fx["instr_commit"])
+            self.assertEqual(bundle["pinned_identities"]["expensive_commit"], fx["frozen_commit"])
+            self.assertTrue(bundle["expensive_retain_work_disk"])
+            self.assertTrue(bundle["instrumentation_overhead_disclosure"]["instrumented"])
+            self.assertFalse(bundle["instrumentation_overhead_disclosure"]["engine_core_modified"])
+
+            exp_trial = [t for t in bundle["trials"] if t["engine"] == "expensive"][0]
+            self.assertEqual(exp_trial["executable_binding"]["binary_sha256"], fx["exp_sha"])
+            self.assertEqual(exp_trial["executable_binding"]["instrumentation_commit"], fx["instr_commit"])
+            self.assertTrue(exp_trial["executable_binding"]["retain_work_disk_env_set"])
+            self.assertEqual(
+                exp_trial["verification"]["host_disk_persistence_verification"]["independent_verification"]["status"],
+                "VERIFIED",
+            )
+
+    def test_44_cli_main_halts_without_silent_fallback_on_missing_or_mismatched_inputs(self) -> None:
+        """Missing or mismatched executable inputs must halt qualification without silent fallback to frozen archive."""
+        import handoff as handoff_mod
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = self._build_cli_fixture_tree(root, expensive_script_body="#!/bin/sh\nexit 0\n")
+            base_args = [
+                "--inputs", str(fx["inp"]),
+                "--assets", str(fx["assets"]),
+                "--fixture-evidence", str(fx["fix_ev"]),
+                "--out", str(fx["out"]),
+            ]
+
+            with mock.patch.object(handoff_mod, "checked", return_value=None):
+                # (a) --competitive without instrumented flags
+                with self.assertRaisesRegex(ValueError, "refusing silent fallback"):
+                    runner_main([*base_args, "--pairs", "15", "--competitive"])
+
+                # (b) --stage1-qualification without --expensive-retain-work-disk
+                with self.assertRaisesRegex(ValueError, "requires --expensive-retain-work-disk"):
+                    runner_main([
+                        *base_args, "--pairs", "1", "--stage1-qualification",
+                        "--expensive-bin", str(fx["exp_bin"]),
+                        "--expensive-binary-sha256", fx["exp_sha"],
+                        "--expensive-instrumentation-commit", fx["instr_commit"],
+                    ])
+
+                # (c) SHA-256 mismatch
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    runner_main([
+                        *base_args, "--pairs", "1", "--stage1-qualification",
+                        "--expensive-bin", str(fx["exp_bin"]),
+                        "--expensive-binary-sha256", "00" * 32,
+                        "--expensive-instrumentation-commit", fx["instr_commit"],
+                        "--expensive-retain-work-disk",
+                    ])
+
+                # (d) Missing instrumentation commit
+                with self.assertRaisesRegex(ValueError, "missing --expensive-instrumentation-commit"):
+                    runner_main([
+                        *base_args, "--pairs", "1", "--stage1-qualification",
+                        "--expensive-bin", str(fx["exp_bin"]),
+                        "--expensive-binary-sha256", fx["exp_sha"],
+                        "--expensive-retain-work-disk",
+                    ])
+
+                # (e) Instrumentation commit aliasing frozen engine commit
+                with self.assertRaisesRegex(ValueError, "must be distinct from frozen"):
+                    runner_main([
+                        *base_args, "--pairs", "1", "--stage1-qualification",
+                        "--expensive-bin", str(fx["exp_bin"]),
+                        "--expensive-binary-sha256", fx["exp_sha"],
+                        "--expensive-instrumentation-commit", fx["frozen_commit"],
+                        "--expensive-retain-work-disk",
+                    ])
+
+                # (f) Missing binary path
+                with self.assertRaisesRegex(ValueError, "does not exist"):
+                    runner_main([
+                        *base_args, "--pairs", "1", "--stage1-qualification",
+                        "--expensive-bin", str(root / "nonexistent_bin"),
+                        "--expensive-binary-sha256", fx["exp_sha"],
+                        "--expensive-instrumentation-commit", fx["instr_commit"],
+                        "--expensive-retain-work-disk",
+                    ])
+
+                # (g) --expensive-retain-work-disk without --expensive-bin
+                with self.assertRaisesRegex(ValueError, "missing --expensive-bin"):
+                    runner_main([
+                        *base_args, "--pairs", "1", "--expensive-retain-work-disk",
+                    ])
+
+    def test_45_cli_main_rejects_diagnostic_contamination_of_primary_cohort(self) -> None:
+        """Diagnostic attribution sampling must stay isolated from primary competitive qualification."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = self._build_cli_fixture_tree(root, expensive_script_body="#!/bin/sh\nexit 0\n")
+            base_args = [
+                "--inputs", str(fx["inp"]),
+                "--assets", str(fx["assets"]),
+                "--fixture-evidence", str(fx["fix_ev"]),
+                "--out", str(fx["out"]),
+            ]
+            with self.assertRaisesRegex(ValueError, "cannot combine --diagnostic-mode"):
+                runner_main([*base_args, "--pairs", "15", "--competitive", "--diagnostic-mode"])
+            with self.assertRaisesRegex(ValueError, "requires --diagnostic-mode"):
+                runner_main([*base_args, "--pairs", "15", "--competitive", "--diagnostic-memory-stat-interval-ms", "25"])
+
+        # Validator also rejects diagnostic_mode=True in strict competitive mode
+        b = make_valid_bundle(15)
+        b["diagnostic_mode"] = True
+        r = validate_bundle(b, competitive=True)
+        self.assertFalse(r["valid"])
+        self.assertTrue(any("diagnostic_mode" in e for e in r["errors"]))
+
+    def test_46_diagnostic_memory_stat_sampler_captures_bounded_samples(self) -> None:
+        """Diagnostic sampler captures memory.stat & memory.current when enabled and emits 0 samples when disabled."""
+        import runner as runner_mod
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "diag_cg"
+            cg.mkdir()
+            (cg / "cgroup.procs").write_text("", encoding="utf-8")
+            (cg / "memory.current").write_text("52428800\n", encoding="utf-8")
+            (cg / "memory.stat").write_text(
+                "anon 31457280\nfile 16777216\nkernel 4194304\nslab 2097152\npgfault 1234\npgmajfault 3\n",
+                encoding="utf-8",
+            )
+            fake_pl = {
+                "placed": True, "method": "direct_write", "direct_errno": None, "direct_errno_name": None,
+                "final_errno": None, "final_errno_name": None, "error_detail": None,
+                "in_cgroup_procs": True, "proc_cgroup_match": True, "placement_elapsed_ms": 0.1,
+            }
+            samples: list[dict[str, Any]] = []
+            with mock.patch.object(runner_mod, "_place_pid_in_cgroup", return_value=fake_pl):
+                rc, timed_out, _out, _err, _wall, _cl, _pl = _run_in_cgroup(
+                    [sys.executable, "-c", "import time; time.sleep(0.06)"],
+                    os.environ.copy(),
+                    cg,
+                    timeout_s=5.0,
+                    diagnostic_memory_stat_interval_ms=15,
+                    diagnostic_samples_out=samples,
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(timed_out)
+            self.assertGreaterEqual(len(samples), 1)
+            summary = runner_mod._summarize_diagnostic_memory_samples(samples)
+            self.assertEqual(summary["peak_anon"], 31457280)
+            self.assertEqual(summary["peak_file"], 16777216)
+            self.assertEqual(summary["final_pgfault"], 1234)
+
+    def test_47_validator_stage1_vs_primary_competitive_and_overhead_disclosure(self) -> None:
+        """Stage 1 1-pair bundle passes --stage1-qualification, fails --competitive, and enforces disclosure integrity."""
+        b1 = make_valid_bundle(1)
+        b1["pinned_identities"] = {
+            **PINNED_IDENTITIES,
+            "expensive_instrumentation_commit": "f5f5954c45a46c21f769f616594cad1250677a89",
+            "expensive_binary_sha256": "16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803",
+        }
+        b1["expensive_retain_work_disk"] = True
+        b1["instrumentation_overhead_disclosure"] = {
+            "instrumented": True,
+            "frozen_engine_commit": PINNED_IDENTITIES["expensive_commit"],
+            "instrumentation_commit": "f5f5954c45a46c21f769f616594cad1250677a89",
+            "binary_sha256": "16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803",
+            "retain_work_disk_enabled": True,
+            "overhead_sources": ["work_disk_fsync_sync_all", "explicit_work_disk_copy_to_EXPENSIVE_RETAIN_WORK_DISK"],
+            "attribution_policy": "Disclose separately; do not attribute to frozen-engine regression.",
+            "engine_core_modified": False,
+        }
+        r_s1 = validate_bundle(b1, competitive=False, stage1_qualification=True)
+        self.assertTrue(r_s1["valid"], r_s1["errors"])
+        self.assertEqual(r_s1["verdict"], "STAGE1_INTEGRATION_QUALIFIED")
+
+        # 1-pair bundle must STILL fail primary --competitive (which requires 15 pairs)
+        r_comp = validate_bundle(b1, competitive=True)
+        self.assertFalse(r_comp["valid"])
+
+        # Tampering engine_core_modified=True in disclosure must fail
+        b_bad = copy.deepcopy(b1)
+        b_bad["instrumentation_overhead_disclosure"]["engine_core_modified"] = True
+        r_bad = validate_bundle(b_bad, competitive=False, stage1_qualification=True)
+        self.assertFalse(r_bad["valid"])
+        self.assertTrue(any("engine_core_modified" in e for e in r_bad["errors"]))
+
+    def test_48_independent_receipt_failure_or_missing_disk_cannot_qualify(self) -> None:
+        """If the instrumented binary omits writing EXPENSIVE_RETAIN_WORK_DISK, CLI qualification must fail closed."""
+        import handoff as handoff_mod
+        import runner as runner_mod
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_exp = make_raw_producer("expensive")
+            raw_fc = make_raw_producer("firecracker")
+            # Expensive binary prints valid JSON but DOES NOT write EXPENSIVE_RETAIN_WORK_DISK
+            exp_script = f"#!/usr/bin/env python3\nimport json\nprint({repr(json.dumps(raw_exp))})\n"
+            fx = self._build_cli_fixture_tree(root, expensive_script_body=exp_script)
+
+            cg_parent = root / "cg_parent"
+            cg_parent.mkdir()
+            (cg_parent / "cgroup.controllers").write_text("cpu memory io\n", encoding="utf-8")
+            (cg_parent / "cgroup.subtree_control").write_text("cpu memory io\n", encoding="utf-8")
+
+            def fake_prepare(parent: Path, tid: str) -> dict[str, Any]:
+                cdir = parent / tid
+                cdir.mkdir(parents=True, exist_ok=True)
+                (cdir / "cgroup.controllers").write_text("cpu memory io\n", encoding="utf-8")
+                (cdir / "cgroup.procs").write_text("", encoding="utf-8")
+                (cdir / "cpu.stat").write_text("usage_usec 120000\nuser_usec 80000\nsystem_usec 40000\n", encoding="utf-8")
+                (cdir / "memory.peak").write_text("104857600\n", encoding="utf-8")
+                (cdir / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="utf-8")
+                (cdir / "io.stat").write_text("8:0 rbytes=4096 wbytes=8192 rios=1 wios=1\n", encoding="utf-8")
+                return {
+                    "parent_path": str(parent), "child_path": str(cdir),
+                    "required_controllers": ["cpu", "memory", "io"],
+                    "parent_controllers": ["cpu", "memory", "io"],
+                    "parent_subtree_control": ["cpu", "memory", "io"],
+                    "child_controllers": ["cpu", "memory", "io"],
+                    "missing_controllers": [],
+                    "parent_verified": True, "child_verified": True, "verified": True,
+                }
+
+            fake_pl = {
+                "placed": True, "method": "direct_write", "direct_errno": None, "direct_errno_name": None,
+                "final_errno": None, "final_errno_name": None, "error_detail": None,
+                "in_cgroup_procs": True, "proc_cgroup_match": True, "placement_elapsed_ms": 0.2,
+            }
+
+            (root / "scripts").mkdir(exist_ok=True)
+            (root / "scripts" / "run-coding-agent-firecracker-v3.py").write_text(
+                f"""#!/usr/bin/env python3
+import argparse, json, pathlib, shutil
+p = argparse.ArgumentParser()
+p.add_argument("--firecracker-bin"); p.add_argument("--kernel"); p.add_argument("--initramfs")
+p.add_argument("--disk"); p.add_argument("--output"); p.add_argument("--retain-work-disk")
+a = p.parse_args()
+shutil.copyfile(a.disk, a.retain_work_disk)
+with open(a.retain_work_disk, "ab") as rf:
+    rf.write(b"\\nAGENT_PERSIST_MARKER_OK\\n")
+pathlib.Path(a.output).write_text({repr(json.dumps(raw_fc))}, encoding="utf-8")
+""",
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(handoff_mod, "checked", return_value=None),
+                mock.patch.object(runner_mod, "prepare_trial_cgroup", side_effect=fake_prepare),
+                mock.patch.object(runner_mod, "_place_pid_in_cgroup", return_value=fake_pl),
+                mock.patch.object(runner_mod, "F7_DIR", root),
+            ):
+                rc = runner_main(
+                    [
+                        "--inputs", str(fx["inp"]),
+                        "--assets", str(fx["assets"]),
+                        "--fixture-evidence", str(fx["fix_ev"]),
+                        "--out", str(fx["out"]),
+                        "--pairs", "1",
+                        "--stage1-qualification",
+                        "--expensive-bin", str(fx["exp_bin"]),
+                        "--expensive-binary-sha256", fx["exp_sha"],
+                        "--expensive-instrumentation-commit", fx["instr_commit"],
+                        "--expensive-retain-work-disk",
+                        "--cgroup-parent", str(cg_parent),
+                    ]
+                )
+
+            self.assertNotEqual(rc, 0)
+            summary = json.loads((fx["out"] / "summary.json").read_text(encoding="utf-8"))
+            self.assertFalse(summary["valid"])
+            self.assertNotEqual(summary["verdict"], "STAGE1_INTEGRATION_QUALIFIED")
+
+    def test_49_workflow_v54_three_stage_contract_and_no_redundant_suites(self) -> None:
+        """Verify 3-stage hardware workflow contract, binary digest pinning, and no redundant historical suites."""
+        wf = SCRIPT_DIR.parent / ".github" / "workflows" / "frontier-vii-c9398b3f-coding-agent-v3.yml"
+        content = wf.read_text(encoding="utf-8")
+        for required_tok in (
+            "instrumented_bin_url:",
+            "16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803",
+            "f5f5954c45a46c21f769f616594cad1250677a89",
+            "--stage1-qualification",
+            "--expensive-retain-work-disk",
+            "--pairs 15",
+            "--competitive",
+            "--diagnostic-mode",
+            "--diagnostic-memory-stat-interval-ms 25",
+            "stage1-integration",
+            "stage2-primary",
+            "stage3-diagnostics",
+        ):
+            self.assertIn(required_tok, content, f"workflow missing {required_tok!r}")
+        # Do not rerun redundant historical Frontier suites in the hardware workflow
+        self.assertNotIn("frontier/test_frontier.py", content)
+        self.assertNotIn("frontier7/test_frontier7.py", content)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

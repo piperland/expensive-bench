@@ -26,6 +26,8 @@ from typing import Any
 SCHEMA_VERSION = "frontier11-calc-repo-paired-v2"
 REQUIRED_PAIRS_COMPETITIVE = 15
 REQUIRED_TRIALS_COMPETITIVE = 30
+REQUIRED_PAIRS_STAGE1 = 1
+REQUIRED_TRIALS_STAGE1 = 2
 REQUIRED_ENGINES = ("expensive", "firecracker")
 REQUIRED_CGROUP_CONTROLLERS = ("cpu", "memory", "io")
 
@@ -121,6 +123,35 @@ def _validate_pinned_identities(bundle: dict[str, Any], errors: list[str], compe
         bin_sha = ident.get("expensive_binary_sha256")
         if not isinstance(bin_sha, str) or not HEX64_RE.match(bin_sha):
             errors.append(f"pinned_identities.expensive_binary_sha256 must be 64-char hex when instrumented, got {bin_sha!r}")
+        if competitive and bundle.get("expensive_retain_work_disk") is False:
+            errors.append(
+                "strict qualification with instrumented executable requires expensive_retain_work_disk == True"
+            )
+        if "instrumentation_overhead_disclosure" in bundle:
+            disc = bundle.get("instrumentation_overhead_disclosure")
+            if not isinstance(disc, dict):
+                errors.append("instrumentation_overhead_disclosure must be an object when present")
+            else:
+                if disc.get("instrumented") is not True:
+                    errors.append("instrumentation_overhead_disclosure.instrumented must be True")
+                if disc.get("engine_core_modified") is not False:
+                    errors.append("instrumentation_overhead_disclosure.engine_core_modified must be False")
+                if disc.get("instrumentation_commit") != instr_commit:
+                    errors.append(
+                        f"instrumentation_overhead_disclosure.instrumentation_commit={disc.get('instrumentation_commit')!r} "
+                        f"!= pinned {instr_commit!r}"
+                    )
+                if disc.get("binary_sha256") != bin_sha:
+                    errors.append(
+                        f"instrumentation_overhead_disclosure.binary_sha256={disc.get('binary_sha256')!r} "
+                        f"!= pinned {bin_sha!r}"
+                    )
+                sources = disc.get("overhead_sources")
+                if not isinstance(sources, list) or not sources:
+                    errors.append("instrumentation_overhead_disclosure.overhead_sources must be a non-empty list")
+                policy = disc.get("attribution_policy")
+                if not isinstance(policy, str) or not policy.strip():
+                    errors.append("instrumentation_overhead_disclosure.attribution_policy must be non-empty")
 
 
 def _validate_cgroup_and_accounting(
@@ -411,6 +442,18 @@ def _validate_verification(trial: dict[str, Any], tid: str, errors: list[str], c
                     f"(got {ind_status!r}; cannot pass on unverified/frozen-binary-deleted disk)"
                 )
 
+    # Validate executable_binding provenance when present
+    exec_bind = trial.get("executable_binding")
+    if isinstance(exec_bind, dict) and engine == "expensive":
+        if exec_bind.get("binary_sha256") is not None:
+            if not isinstance(exec_bind["binary_sha256"], str) or not HEX64_RE.match(exec_bind["binary_sha256"]):
+                errors.append(f"{tid}: executable_binding.binary_sha256 invalid: {exec_bind['binary_sha256']!r}")
+        if exec_bind.get("instrumentation_commit") is not None:
+            if not isinstance(exec_bind["instrumentation_commit"], str) or not HEX40_RE.match(exec_bind["instrumentation_commit"]):
+                errors.append(f"{tid}: executable_binding.instrumentation_commit invalid: {exec_bind['instrumentation_commit']!r}")
+            if competitive and exec_bind.get("retain_work_disk_env_set") is not True:
+                errors.append(f"{tid}: executable_binding.retain_work_disk_env_set must be True for instrumented competitive trial")
+
     # Validate lifecycle_accounting boundaries if present (required in competitive mode)
     lc = trial.get("lifecycle_accounting")
     if competitive and not isinstance(lc, dict):
@@ -514,17 +557,36 @@ def _median_or_none(values: list[float]) -> float | None:
     return round(statistics.median(values), 3) if values else None
 
 
-def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[str, Any]:
+def validate_bundle(
+    bundle: dict[str, Any],
+    competitive: bool = True,
+    *,
+    stage1_qualification: bool = False,
+) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
 
     if not isinstance(bundle, dict):
         return {"valid": False, "competitive": competitive, "verdict": "REJECTED", "errors": ["bundle must be JSON object"], "warnings": [], "summary": {}}
 
+    strict = bool(competitive or stage1_qualification)
+    if competitive and stage1_qualification:
+        errors.append("cannot combine primary --competitive with --stage1-qualification")
+
     if bundle.get("schema_version") != SCHEMA_VERSION:
         errors.append(f"schema_version must be {SCHEMA_VERSION!r}, got {bundle.get('schema_version')!r}")
 
-    _validate_pinned_identities(bundle, errors, competitive=competitive)
+    if strict and bundle.get("diagnostic_mode") is True:
+        errors.append(
+            "diagnostic_mode bundle cannot pass strict competitive/stage1 qualification "
+            "(keep diagnostic attribution sampling isolated from primary timing cohort)"
+        )
+    if strict and bundle.get("diagnostic_memory_stat_interval_ms") is not None:
+        errors.append(
+            "diagnostic_memory_stat_interval_ms must be null in primary competitive/stage1 qualification"
+        )
+
+    _validate_pinned_identities(bundle, errors, competitive=strict)
 
     declared_pairs = bundle.get("declared_pairs")
     declared_trials = bundle.get("declared_trials")
@@ -533,15 +595,19 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
     if not _is_nonneg_int(declared_trials) or declared_trials != (declared_pairs or 0) * 2:
         errors.append(f"declared_trials must equal declared_pairs * 2, got {declared_trials!r}")
 
-    if competitive:
-        if declared_pairs != REQUIRED_PAIRS_COMPETITIVE:
+    req_pairs = REQUIRED_PAIRS_STAGE1 if stage1_qualification else REQUIRED_PAIRS_COMPETITIVE
+    req_trials = REQUIRED_TRIALS_STAGE1 if stage1_qualification else REQUIRED_TRIALS_COMPETITIVE
+    mode_label = "stage1 qualification" if stage1_qualification else "competitive mode"
+
+    if strict:
+        if declared_pairs != req_pairs:
             errors.append(
-                f"competitive mode independently requires declared_pairs == {REQUIRED_PAIRS_COMPETITIVE}, "
+                f"{mode_label} independently requires declared_pairs == {req_pairs}, "
                 f"got {declared_pairs!r}"
             )
-        if declared_trials != REQUIRED_TRIALS_COMPETITIVE:
+        if declared_trials != req_trials:
             errors.append(
-                f"competitive mode independently requires declared_trials == {REQUIRED_TRIALS_COMPETITIVE}, "
+                f"{mode_label} independently requires declared_trials == {req_trials}, "
                 f"got {declared_trials!r}"
             )
 
@@ -552,8 +618,8 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
 
     if _is_nonneg_int(declared_trials) and len(trials) != declared_trials:
         errors.append(f"len(trials)={len(trials)} does not match declared_trials={declared_trials}")
-    if competitive and len(trials) != REQUIRED_TRIALS_COMPETITIVE:
-        errors.append(f"competitive mode requires exactly {REQUIRED_TRIALS_COMPETITIVE} trials, got {len(trials)}")
+    if strict and len(trials) != req_trials:
+        errors.append(f"{mode_label} requires exactly {req_trials} trials, got {len(trials)}")
 
     # Equal resource contract check across engines
     rc_cfg = bundle.get("resource_contract")
@@ -594,22 +660,35 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
         _validate_signal_classification(trial, tid, errors)
 
         if status == "COMPLETED":
-            _validate_cgroup_and_accounting(trial, tid, errors, competitive=competitive)
-            _validate_placement_and_cleanup(trial, tid, errors, competitive=competitive)
+            _validate_cgroup_and_accounting(trial, tid, errors, competitive=strict)
+            _validate_placement_and_cleanup(trial, tid, errors, competitive=strict)
             _validate_timing(trial, tid, errors)
-            _validate_verification(trial, tid, errors, competitive=competitive, expected_input_disk_sha256=(bundle.get('pinned_identities') or {}).get('agent_ext4_sha256'))
+            _validate_verification(trial, tid, errors, competitive=strict, expected_input_disk_sha256=(bundle.get('pinned_identities') or {}).get('agent_ext4_sha256'))
+            ident = bundle.get("pinned_identities") or {}
+            exec_bind = trial.get("executable_binding")
+            if engine == "expensive" and isinstance(exec_bind, dict):
+                if ident.get("expensive_binary_sha256") and exec_bind.get("binary_sha256") != ident.get("expensive_binary_sha256"):
+                    errors.append(
+                        f"{tid}: executable_binding.binary_sha256={exec_bind.get('binary_sha256')!r} "
+                        f"!= pinned {ident.get('expensive_binary_sha256')!r}"
+                    )
+                if ident.get("expensive_instrumentation_commit") and exec_bind.get("instrumentation_commit") != ident.get("expensive_instrumentation_commit"):
+                    errors.append(
+                        f"{tid}: executable_binding.instrumentation_commit={exec_bind.get('instrumentation_commit')!r} "
+                        f"!= pinned {ident.get('expensive_instrumentation_commit')!r}"
+                    )
         elif status == "INCOMPLETE_HOLD":
-            if competitive:
+            if strict:
                 errors.append(f"{tid}: trial marked INCOMPLETE_HOLD ({trial.get('failure_reason')})")
         elif status == "UNATTEMPTED":
-            if competitive:
+            if strict:
                 errors.append(f"{tid}: trial is UNATTEMPTED (incomplete schedule)")
         else:
             if not trial.get("failure_reason"):
                 errors.append(f"{tid}: non-COMPLETED trial ({status}) must record failure_reason")
 
     # Verify matched interleaved AB/BA pairing
-    expected_pair_count = REQUIRED_PAIRS_COMPETITIVE if competitive else (declared_pairs if isinstance(declared_pairs, int) else len(pairs_seen))
+    expected_pair_count = req_pairs if strict else (declared_pairs if isinstance(declared_pairs, int) else len(pairs_seen))
     for p in range(1, expected_pair_count + 1):
         ptrials = pairs_seen.get(p, [])
         if len(ptrials) != 2:
@@ -649,15 +728,20 @@ def validate_bundle(bundle: dict[str, Any], competitive: bool = True) -> dict[st
                     if _is_finite_nonneg(ac.get(k)):
                         metrics[eng][k].append(float(ac[k]))
 
-    if competitive and matched_completed_pairs == 0:
-        errors.append("competitive mode has 0 matched completed pairs")
+    if strict and matched_completed_pairs == 0:
+        errors.append(f"{mode_label} has 0 matched completed pairs")
 
     if bundle.get("session_status") == "FINISHED" and (bundle.get("cleanup_hold_reason") or status_counts.get("INCOMPLETE_HOLD", 0) > 0):
         errors.append("bundle.session_status cannot be FINISHED when cleanup_hold_reason or INCOMPLETE_HOLD trials exist")
     has_incomplete_hold = status_counts.get("INCOMPLETE_HOLD", 0) > 0 or bundle.get("session_status") == "INCOMPLETE_HOLD"
     valid = len(errors) == 0
     if valid:
-        verdict = "QUALIFIED_COMPETITIVE_VALID" if competitive else "SCHEMA_VALID_NONCOMPETITIVE"
+        if stage1_qualification:
+            verdict = "STAGE1_INTEGRATION_QUALIFIED"
+        elif competitive:
+            verdict = "QUALIFIED_COMPETITIVE_VALID"
+        else:
+            verdict = "SCHEMA_VALID_NONCOMPETITIVE"
     elif has_incomplete_hold:
         verdict = "INCOMPLETE_HOLD"
     else:
@@ -695,11 +779,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Enforce strict competitive qualification gates (15 pairs, 0 UNATTEMPTED, complete cgroup v2 counters).",
     )
+    parser.add_argument(
+        "--stage1-qualification",
+        action="store_true",
+        help="Enforce all strict qualification gates on Stage 1 (1 pair = 2 trials) integration gate.",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write validation JSON report.")
     args = parser.parse_args(argv)
 
     data = json.loads(args.bundle_path.read_text(encoding="utf-8"))
-    report = validate_bundle(data, competitive=args.competitive)
+    report = validate_bundle(
+        data,
+        competitive=args.competitive,
+        stage1_qualification=args.stage1_qualification,
+    )
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

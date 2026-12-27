@@ -23,12 +23,14 @@ import errno
 import hashlib
 import json
 import os
+import re
 import resource
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,8 @@ for p in (SCRIPT_DIR, F7_DIR):
         sys.path.insert(0, str(p))
 
 from validator import (  # noqa: E402
+    HEX40_RE,
+    HEX64_RE,
     PHASE_SUM_TOLERANCE_MS,
     REQUIRED_CGROUP_CONTROLLERS,
     REQUIRED_TIMING_PHASES,
@@ -614,8 +618,8 @@ def map_raw_producer_to_trial(
     # Check for independent persistence failure or contradiction
     indep_status = hd_verification["independent_verification"].get("status")
     indep_verified = hd_verification["independent_verification"].get("verified")
-    if indep_status == "FAILED" or (indep_verified is False):
-        output_errors.append("independent host disk persistence verification FAILED")
+    if indep_status in ("FAILED", "UNAVAILABLE") or (indep_verified is False):
+        output_errors.append(f"independent host disk persistence verification failed (status={indep_status!r})")
     elif indep_verified is not None and bool(indep_verified) != bool(host_disk_persisted):
         output_errors.append(
             f"contradictory persistence evidence: producer_reported={host_disk_persisted} "
@@ -748,6 +752,8 @@ def _update_checkpoint(
     output_dir: Path,
     bundle: dict[str, Any],
     competitive: bool,
+    *,
+    stage1_qualification: bool = False,
 ) -> dict[str, Any]:
     trials = bundle["trials"]
     counts: dict[str, int] = {}
@@ -767,7 +773,7 @@ def _update_checkpoint(
         "status_counts": counts,
     }
     atomic_write_json(output_dir / "bundle.json", bundle)
-    report = validate_bundle(bundle, competitive=competitive)
+    report = validate_bundle(bundle, competitive=competitive, stage1_qualification=stage1_qualification)
     atomic_write_json(output_dir / "summary.json", report)
     return report
 
@@ -1042,6 +1048,161 @@ def _place_pid_in_cgroup(
     }
 
 
+DIAGNOSTIC_MEMORY_STAT_KEYS = (
+    "anon",
+    "file",
+    "kernel",
+    "slab",
+    "sock",
+    "shmem",
+    "pgfault",
+    "pgmajfault",
+)
+DIAGNOSTIC_MAX_SAMPLES = 500
+
+
+def _sample_cgroup_memory_stat(child_cgroup: Path) -> dict[str, int | None]:
+    sample: dict[str, int | None] = {}
+    cur_file = child_cgroup / "memory.current"
+    try:
+        sample["memory_current_bytes"] = int(cur_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        sample["memory_current_bytes"] = None
+    stat_file = child_cgroup / "memory.stat"
+    parsed: dict[str, int] = {}
+    try:
+        for line in stat_file.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in DIAGNOSTIC_MEMORY_STAT_KEYS:
+                try:
+                    parsed[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    for k in DIAGNOSTIC_MEMORY_STAT_KEYS:
+        sample[k] = parsed.get(k)
+    return sample
+
+
+def _summarize_diagnostic_memory_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    if not samples:
+        return {"sample_count": 0}
+    summary: dict[str, Any] = {"sample_count": len(samples)}
+    for key in ("memory_current_bytes", "anon", "file", "kernel", "slab", "shmem"):
+        vals = [s[key] for s in samples if isinstance(s.get(key), int)]
+        summary[f"peak_{key}"] = max(vals) if vals else None
+    for key in ("pgfault", "pgmajfault"):
+        vals = [s[key] for s in samples if isinstance(s.get(key), int)]
+        summary[f"final_{key}"] = vals[-1] if vals else None
+    return summary
+
+
+def resolve_expensive_executable(
+    *,
+    inputs_dir: Path,
+    frozen_engine_commit: str,
+    expensive_bin_arg: Path | None,
+    expensive_binary_sha256_arg: str | None,
+    expensive_instrumentation_commit_arg: str | None,
+    expensive_retain_work_disk: bool,
+    competitive: bool,
+    stage1_qualification: bool,
+    unpack_frozen_fn: Callable[[], Path],
+) -> tuple[Path, str, str | None, dict[str, Any] | None]:
+    """Resolve and strictly verify the Expensive executable without silent fallback.
+
+    Returns: (executable_path, actual_sha256, instrumentation_commit_or_none, overhead_disclosure_or_none).
+    """
+    any_instr_flag = any(
+        [
+            expensive_bin_arg is not None,
+            expensive_binary_sha256_arg is not None,
+            expensive_instrumentation_commit_arg is not None,
+            expensive_retain_work_disk,
+        ]
+    )
+    if (competitive or stage1_qualification) and not any_instr_flag:
+        raise ValueError(
+            "strict competitive/stage1 qualification requires explicit instrumented executable binding "
+            "(--expensive-bin, --expensive-binary-sha256, --expensive-instrumentation-commit, "
+            "--expensive-retain-work-disk); refusing silent fallback to frozen archive binary"
+        )
+    if (competitive or stage1_qualification) and not expensive_retain_work_disk:
+        raise ValueError(
+            "strict competitive/stage1 qualification requires --expensive-retain-work-disk "
+            "for independent host debugfs verification"
+        )
+
+    if any_instr_flag:
+        missing: list[str] = []
+        if expensive_bin_arg is None:
+            missing.append("--expensive-bin")
+        if not expensive_binary_sha256_arg:
+            missing.append("--expensive-binary-sha256")
+        if not expensive_instrumentation_commit_arg:
+            missing.append("--expensive-instrumentation-commit")
+        if missing:
+            raise ValueError(
+                f"incomplete instrumented executable configuration (missing {', '.join(missing)}); "
+                "refusing silent fallback to frozen archive binary"
+            )
+        assert expensive_bin_arg is not None
+        assert expensive_binary_sha256_arg is not None
+        assert expensive_instrumentation_commit_arg is not None
+
+        expected_sha = expensive_binary_sha256_arg.strip().lower()
+        instr_commit = expensive_instrumentation_commit_arg.strip().lower()
+        if not HEX64_RE.match(expected_sha):
+            raise ValueError(f"--expensive-binary-sha256 must be 64-char lowercase hex, got {expensive_binary_sha256_arg!r}")
+        if not HEX40_RE.match(instr_commit):
+            raise ValueError(
+                f"--expensive-instrumentation-commit must be 40-char lowercase hex, got {expensive_instrumentation_commit_arg!r}"
+            )
+        if instr_commit == frozen_engine_commit.lower():
+            raise ValueError(
+                f"--expensive-instrumentation-commit ({instr_commit}) must be distinct from frozen "
+                f"engine commit ({frozen_engine_commit})"
+            )
+
+        exe_path = expensive_bin_arg.resolve()
+        if not exe_path.is_file():
+            raise ValueError(f"--expensive-bin does not exist or is not a file: {exe_path}")
+        if not os.access(exe_path, os.X_OK):
+            raise ValueError(f"--expensive-bin is not executable: {exe_path}")
+
+        actual_sha = sha256_file(exe_path)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"--expensive-bin SHA-256 mismatch for {exe_path}: actual={actual_sha} != expected={expected_sha}"
+            )
+
+        disclosure = {
+            "instrumented": True,
+            "frozen_engine_commit": frozen_engine_commit,
+            "instrumentation_commit": instr_commit,
+            "binary_sha256": actual_sha,
+            "retain_work_disk_enabled": bool(expensive_retain_work_disk),
+            "overhead_sources": [
+                "work_disk_fsync_sync_all",
+                "explicit_work_disk_copy_to_EXPENSIVE_RETAIN_WORK_DISK",
+            ],
+            "attribution_policy": (
+                "Opt-in example-only retention instrumentation adds post-trial sync_all() and "
+                "working-disk copy overhead; disclose separately and do not attribute to a "
+                "frozen-engine performance regression."
+            ),
+            "engine_core_modified": False,
+        }
+        return exe_path, actual_sha, instr_commit, disclosure
+
+    # Non-competitive explicit frozen fallback path
+    frozen_bin = unpack_frozen_fn()
+    if not frozen_bin.is_file():
+        raise ValueError(f"missing verified frozen coding_agent_eval binary: {frozen_bin}")
+    return frozen_bin, sha256_file(frozen_bin), None, None
+
+
 def _run_in_cgroup(
     cmd: list[str],
     env: dict[str, str],
@@ -1051,6 +1212,8 @@ def _run_in_cgroup(
     allow_sudo_placement: bool = True,
     verify_proc_cgroup: bool = True,
     placement_timeout_s: float = DEFAULT_PLACEMENT_TIMEOUT_S,
+    diagnostic_memory_stat_interval_ms: int | None = None,
+    diagnostic_samples_out: list[dict[str, Any]] | None = None,
 ) -> tuple[int | None, bool, str, str, float, dict[str, Any], dict[str, Any]]:
     """Run cmd as the same unprivileged runner identity inside child_cgroup via sync-pipe gate.
 
@@ -1144,8 +1307,32 @@ def _run_in_cgroup(
     finally:
         os.close(gate_w)
 
+    stop_sampler: threading.Event | None = None
+    sampler_thread: threading.Thread | None = None
+    if (
+        diagnostic_memory_stat_interval_ms is not None
+        and diagnostic_samples_out is not None
+        and child_cgroup is not None
+    ):
+        stop_sampler = threading.Event()
+        interval_s = max(0.01, float(diagnostic_memory_stat_interval_ms) / 1000.0)
+
+        def _sampler() -> None:
+            while not stop_sampler.is_set() and len(diagnostic_samples_out) < DIAGNOSTIC_MAX_SAMPLES:
+                snap = _sample_cgroup_memory_stat(child_cgroup)
+                snap["t_ms"] = round((time.monotonic() - t0) * 1000.0, 3)
+                diagnostic_samples_out.append(snap)
+                stop_sampler.wait(interval_s)
+
+        sampler_thread = threading.Thread(target=_sampler, daemon=True)
+        sampler_thread.start()
+
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
+        if stop_sampler is not None:
+            stop_sampler.set()
+        if sampler_thread is not None:
+            sampler_thread.join(timeout=1.0)
         wall_ms = (time.monotonic() - t0) * 1000.0
         t_clean = time.monotonic()
         stray_pids, stray_err = _read_cgroup_pids_strict(child_cgroup)
@@ -1173,6 +1360,10 @@ def _run_in_cgroup(
             }
         return proc.returncode, False, stdout, stderr, wall_ms, cleanup, placement
     except subprocess.TimeoutExpired as exc:
+        if stop_sampler is not None:
+            stop_sampler.set()
+        if sampler_thread is not None:
+            sampler_thread.join(timeout=1.0)
         cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
         try:
             stdout, stderr = proc.communicate(timeout=1.0)
@@ -1367,6 +1558,10 @@ def run_session(
     session_budget_s: int | None = None,
     upload_reserve_s: int = DEFAULT_UPLOAD_RESERVE_S,
     expensive_retain_work_disk: bool = False,
+    stage1_qualification: bool = False,
+    diagnostic_mode: bool = False,
+    diagnostic_memory_stat_interval_ms: int | None = None,
+    instrumentation_overhead_disclosure: dict[str, Any] | None = None,
     trial_executor: Callable[[dict[str, Any], Path, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute or checkpoint a paired Frontier XI session.
@@ -1374,6 +1569,17 @@ def run_session(
     Writes schedule.json and initial UNATTEMPTED bundle.json BEFORE any trial runs,
     then checkpoints atomically after every trial.
     """
+    strict_mode = bool(competitive or stage1_qualification)
+    if competitive and stage1_qualification:
+        raise ValueError("cannot combine --competitive with --stage1-qualification")
+    if strict_mode and diagnostic_mode:
+        raise ValueError("cannot combine --diagnostic-mode with strict --competitive or --stage1-qualification")
+    if diagnostic_memory_stat_interval_ms is not None:
+        if not diagnostic_mode:
+            raise ValueError("--diagnostic-memory-stat-interval-ms requires --diagnostic-mode")
+        if diagnostic_memory_stat_interval_ms < 10:
+            raise ValueError("--diagnostic-memory-stat-interval-ms must be >= 10 ms")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     raw_dir = output_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -1396,6 +1602,11 @@ def run_session(
         "session_started_at_utc": utc_now_iso(),
         "session_status": "IN_PROGRESS",
         "competitive": competitive,
+        "stage1_qualification": stage1_qualification,
+        "diagnostic_mode": diagnostic_mode,
+        "diagnostic_memory_stat_interval_ms": diagnostic_memory_stat_interval_ms,
+        "expensive_retain_work_disk": bool(expensive_retain_work_disk),
+        "instrumentation_overhead_disclosure": instrumentation_overhead_disclosure,
         "declared_pairs": pairs,
         "declared_trials": len(schedule),
         "resource_contract": {"vcpus": 1, "memory_mib": 256},
@@ -1412,7 +1623,7 @@ def run_session(
     }
 
     # Check in initial UNATTEMPTED bundle before any execution
-    _update_checkpoint(output_dir, bundle, competitive=competitive)
+    _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
 
     if trial_executor is None:
         try:
@@ -1430,10 +1641,10 @@ def run_session(
                 "message": msg,
             }
             bundle["session_finished_at_utc"] = utc_now_iso()
-            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
             return bundle, report
         bundle["cgroup_parent_preflight"] = parent_preflight
-        if competitive and not parent_preflight["parent_verified"]:
+        if strict_mode and not parent_preflight["parent_verified"]:
             bundle["session_status"] = "INCOMPLETE_HOLD"
             bundle["preflight_hold_reason"] = (
                 "CGROUP_V2_PARENT_UNVERIFIED: missing controllers "
@@ -1447,7 +1658,7 @@ def run_session(
                 "message": bundle["preflight_hold_reason"],
             }
             bundle["session_finished_at_utc"] = utc_now_iso()
-            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
             return bundle, report
 
         try:
@@ -1491,12 +1702,12 @@ def run_session(
                 "message": msg,
             }
             bundle["session_finished_at_utc"] = utc_now_iso()
-            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
             return bundle, report
         bundle["cgroup_placement_preflight"] = placement_preflight
         atomic_write_json(output_dir / "placement-preflight.json", placement_preflight)
-        _update_checkpoint(output_dir, bundle, competitive=competitive)
-        if competitive and not placement_preflight["verified"]:
+        _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
+        if strict_mode and not placement_preflight["verified"]:
             pl = placement_preflight.get("placement") or {}
             bundle["session_status"] = "INCOMPLETE_HOLD"
             bundle["preflight_hold_reason"] = (
@@ -1513,7 +1724,7 @@ def run_session(
                 "message": placement_preflight.get("error_detail"),
             }
             bundle["session_finished_at_utc"] = utc_now_iso()
-            report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+            report = _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
             return bundle, report
 
     deadline_monotonic = (time.monotonic() + float(session_budget_s)) if session_budget_s is not None else None
@@ -1536,7 +1747,7 @@ def run_session(
         else:
             cg_ver = prepare_trial_cgroup(cgroup_parent, tid)
             child_dir = Path(cg_ver["child_path"])
-            if competitive and not cg_ver["verified"]:
+            if strict_mode and not cg_ver["verified"]:
                 trial_record = map_raw_producer_to_trial(
                     item,
                     None,
@@ -1606,12 +1817,15 @@ def run_session(
                             str(fc_final_disk),
                         ]
 
+                    diag_samples: list[dict[str, Any]] | None = [] if (diagnostic_mode and diagnostic_memory_stat_interval_ms is not None) else None
                     try:
                         rc, timed_out, stdout, stderr, wall_ms, cleanup_info, placement_info = _run_in_cgroup(
                             cmd,
                             env,
                             child_dir if cg_ver["verified"] else None,
                             trial_timeout_s,
+                            diagnostic_memory_stat_interval_ms=diagnostic_memory_stat_interval_ms if diagnostic_mode else None,
+                            diagnostic_samples_out=diag_samples,
                         )
                     except Exception as exc:
                         err_no, err_name = _errno_info(exc)
@@ -1781,13 +1995,30 @@ def run_session(
                         runner_subprocess_wall_ms=wall_ms,
                         cgroup_verification=cg_ver,
                         cgroup_counters=cg_counters,
-                        competitive=competitive,
+                        competitive=strict_mode,
                         independent_persistence_receipt=indep_receipt,
                         lifecycle_accounting=lifecycle_acct,
                         end_to_end_trial_wall_ms=end_to_end_trial_wall_ms,
                     )
                     trial_record["cleanup"] = cleanup_info
                     trial_record["placement"] = placement_info
+                    if item["engine"] == "expensive":
+                        trial_record["executable_binding"] = {
+                            "binary_path": str(expensive_bin) if expensive_bin else None,
+                            "binary_sha256": pinned_identities.get("expensive_binary_sha256"),
+                            "frozen_engine_commit": pinned_identities.get("expensive_commit"),
+                            "instrumentation_commit": pinned_identities.get("expensive_instrumentation_commit"),
+                            "retain_work_disk_env_set": bool(expensive_retain_work_disk),
+                        }
+                    else:
+                        trial_record["executable_binding"] = {
+                            "binary_path": str(firecracker_bin) if firecracker_bin else None,
+                            "firecracker_version": pinned_identities.get("firecracker_version"),
+                            "retain_work_disk_flag_set": True,
+                        }
+                    if diag_samples is not None:
+                        trial_record["diagnostic_memory_stat_samples"] = diag_samples
+                        trial_record["diagnostic_memory_stat_summary"] = _summarize_diagnostic_memory_samples(diag_samples)
                     place_ms = float(placement_info.get("placement_elapsed_ms") or 0.0)
                     clean_ms = float(cleanup_info.get("cleanup_elapsed_ms") or 0.0)
                     trial_record.setdefault("timing", {})
@@ -1825,7 +2056,7 @@ def run_session(
                         trial_record["trial_execution_state"] = "EXECUTED"
 
         bundle["trials"][idx] = trial_record
-        _update_checkpoint(output_dir, bundle, competitive=competitive)
+        _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
         if stopped_early_status == "INCOMPLETE_HOLD":
             break
 
@@ -1835,18 +2066,57 @@ def run_session(
     else:
         bundle["session_status"] = "INCOMPLETE_HOLD" if any_hold else "FINISHED"
     bundle["session_finished_at_utc"] = utc_now_iso()
-    report = _update_checkpoint(output_dir, bundle, competitive=competitive)
+    report = _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
     return bundle, report
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Frontier XI paired calc-repo-build-test-v1 benchmark runner (v2).")
+    parser = argparse.ArgumentParser(description="Frontier XI paired calc-repo-build-test-v1 benchmark runner (v5.4).")
     parser.add_argument("--inputs", type=Path, required=True, help="Directory with fetched handoff inputs + agent.ext4")
     parser.add_argument("--assets", type=Path, required=True, help="Directory with fetched vmlinux + firecracker")
     parser.add_argument("--fixture-evidence", type=Path, required=True, help="Directory with fixture-packages.json & fixture.sha256")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for schedule, bundle, summary, and raw trials")
     parser.add_argument("--pairs", type=int, default=DEFAULT_PAIRS)
-    parser.add_argument("--competitive", action="store_true", help="Strict competitive mode (cgroup v2 required, no fallback).")
+    parser.add_argument("--competitive", action="store_true", help="Strict 15-pair competitive qualification mode (cgroup v2 + instrumented retention required, no fallback).")
+    parser.add_argument(
+        "--stage1-qualification",
+        action="store_true",
+        help="Strict Stage 1 integration & persistence qualification gate (1 pair = 2 trials, all competitive checks enforced).",
+    )
+    parser.add_argument(
+        "--expensive-bin",
+        type=Path,
+        default=None,
+        help="Path to pinned instrumented coding_agent_eval executable (required for --competitive and --stage1-qualification).",
+    )
+    parser.add_argument(
+        "--expensive-binary-sha256",
+        type=str,
+        default=None,
+        help="Pinned 64-char lowercase hex SHA-256 digest for --expensive-bin.",
+    )
+    parser.add_argument(
+        "--expensive-instrumentation-commit",
+        type=str,
+        default=None,
+        help="Pinned 40-char lowercase hex instrumentation commit (must be distinct from frozen engine commit).",
+    )
+    parser.add_argument(
+        "--expensive-retain-work-disk",
+        action="store_true",
+        help="Activate EXPENSIVE_RETAIN_WORK_DISK so the runner performs independent host debugfs verification.",
+    )
+    parser.add_argument(
+        "--diagnostic-mode",
+        action="store_true",
+        help="Run a separate bounded diagnostic attribution pass (cannot be combined with --competitive or --stage1-qualification).",
+    )
+    parser.add_argument(
+        "--diagnostic-memory-stat-interval-ms",
+        type=int,
+        default=None,
+        help="Optional cgroup v2 memory.stat sampling interval in ms during --diagnostic-mode only (>= 10).",
+    )
     parser.add_argument("--cgroup-parent", type=Path, default=DEFAULT_CGROUP_PARENT)
     parser.add_argument("--trial-timeout-s", type=int, default=DEFAULT_TRIAL_TIMEOUT_S)
     parser.add_argument(
@@ -1866,6 +2136,17 @@ def main(argv: list[str] | None = None) -> int:
     from handoff import CFG, PERF, checked, unpack  # noqa: E402
     from matched_v2 import unpack_fixture  # noqa: E402
 
+    if args.competitive and args.stage1_qualification:
+        raise ValueError("cannot combine --competitive with --stage1-qualification")
+    if (args.competitive or args.stage1_qualification) and args.diagnostic_mode:
+        raise ValueError("cannot combine --diagnostic-mode with --competitive or --stage1-qualification")
+    if args.diagnostic_memory_stat_interval_ms is not None and not args.diagnostic_mode:
+        raise ValueError("--diagnostic-memory-stat-interval-ms requires --diagnostic-mode")
+    if args.stage1_qualification and args.pairs != 1:
+        raise ValueError(f"--stage1-qualification requires --pairs 1, got --pairs {args.pairs}")
+    if args.competitive and args.pairs != DEFAULT_PAIRS:
+        raise ValueError(f"--competitive requires --pairs {DEFAULT_PAIRS}, got --pairs {args.pairs}")
+
     inp = args.inputs.resolve()
     assets = args.assets.resolve()
     fix_ev = args.fixture_evidence.resolve()
@@ -1877,12 +2158,23 @@ def main(argv: list[str] | None = None) -> int:
     if not firecracker_bin.is_file():
         raise ValueError("missing pinned Firecracker binary")
 
-    perf_dir = inp / "matched-perf"
-    if not perf_dir.exists():
-        unpack(inp / PERF, perf_dir, "performance")
-    expensive_bin = perf_dir / "coding_agent_eval"
-    if not expensive_bin.is_file():
-        raise ValueError("missing verified coding_agent_eval binary")
+    def _unpack_frozen_expensive() -> Path:
+        perf_dir = inp / "matched-perf"
+        if not perf_dir.exists():
+            unpack(inp / PERF, perf_dir, "performance")
+        return perf_dir / "coding_agent_eval"
+
+    expensive_bin, expensive_bin_sha, instr_commit, overhead_disclosure = resolve_expensive_executable(
+        inputs_dir=inp,
+        frozen_engine_commit=CFG["engine_commit"],
+        expensive_bin_arg=args.expensive_bin,
+        expensive_binary_sha256_arg=args.expensive_binary_sha256,
+        expensive_instrumentation_commit_arg=args.expensive_instrumentation_commit,
+        expensive_retain_work_disk=args.expensive_retain_work_disk,
+        competitive=args.competitive,
+        stage1_qualification=args.stage1_qualification,
+        unpack_frozen_fn=_unpack_frozen_expensive,
+    )
 
     comp_dir = inp / "comparison-v1"
     if not comp_dir.exists():
@@ -1907,19 +2199,23 @@ def main(argv: list[str] | None = None) -> int:
     if not fc_script.is_file():
         raise ValueError(f"missing Firecracker wrapper: {fc_script}")
 
-    pinned = {
+    pinned: dict[str, Any] = {
         "expensive_commit": CFG["engine_commit"],
+        "expensive_binary_sha256": expensive_bin_sha,
         "firecracker_version": "v1.18.0",
         "kernel_sha256": sha256_file(kernel),
         "initramfs_sha256": sha256_file(initramfs),
         "agent_ext4_sha256": expected_disk_sha,
         "repo_tar_sha256": repo_tar_sha,
     }
+    if instr_commit is not None:
+        pinned["expensive_instrumentation_commit"] = instr_commit
 
     bundle, report = run_session(
         output_dir=out,
         pairs=args.pairs,
         competitive=args.competitive,
+        stage1_qualification=args.stage1_qualification,
         cgroup_parent=args.cgroup_parent,
         pinned_identities=pinned,
         agent_ext4=agent_disk,
@@ -1931,6 +2227,10 @@ def main(argv: list[str] | None = None) -> int:
         trial_timeout_s=args.trial_timeout_s,
         session_budget_s=args.session_budget_s,
         upload_reserve_s=args.upload_reserve_s,
+        expensive_retain_work_disk=args.expensive_retain_work_disk,
+        diagnostic_mode=args.diagnostic_mode,
+        diagnostic_memory_stat_interval_ms=args.diagnostic_memory_stat_interval_ms,
+        instrumentation_overhead_disclosure=overhead_disclosure,
     )
     if bundle.get("session_status") in ("INCOMPLETE_HOLD", "DEADLINE_RESERVE_STOP"):
         return 2
