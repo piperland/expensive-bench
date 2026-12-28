@@ -133,9 +133,13 @@ jobs:
             echo "ERROR: instrumented_bin_url is required (no silent fallback to frozen archive)" >&2
             exit 1
           fi
-          mkdir -p inputs/instrumented assets
           python3 frontier7-c9398b3f/handoff.py qualification inputs
-          python3 bench/fetch.py --out assets             --firecracker-version v1.18.0             --firecracker-sha256 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd             --kernel-url https://github.com/piperland/expensive-bench/releases/download/assets-v1/vmlinux-6.1.188             --kernel-sha256 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4
+          mkdir -p inputs/instrumented
+          python3 bench/fetch.py --out assets --version v1.18.0 \
+            --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188 \
+            --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4 \
+            --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
+            | tee frontier11-evidence/artifacts.json
           curl -fsSL --retry 3 "$INSTR_URL" -o inputs/instrumented/coding_agent_eval
           chmod 0755 inputs/instrumented/coding_agent_eval
           ACTUAL_SHA="$(sha256sum inputs/instrumented/coding_agent_eval | awk '{print $1}')"
@@ -149,12 +153,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p frontier11-evidence/fixture
-          bash frontier/build-fixture.sh inputs/agent.ext4 frontier11-evidence/fixture
+          bash frontier/build-fixture.sh inputs/agent.ext4 frontier11-evidence/fixture 2>&1 | tee frontier11-evidence/fixture-build.log
           chmod 0444 inputs/agent.ext4
-          cat frontier11-evidence/fixture/fixture.sha256
+          sha256sum -c frontier11-evidence/fixture/fixture.sha256
           cat frontier11-evidence/fixture/fixture-packages.json
 
       - name: Stage 1 — Integration & independent persistence qualification gate (1 pair = 2 trials)
+        id: stage1
         timeout-minutes: 6
         env:
           INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
@@ -165,6 +170,7 @@ jobs:
           python3 frontier11-calc-repo/validator.py             frontier11-evidence/stage1-integration/bundle.json             --stage1-qualification             --json-out frontier11-evidence/stage1-integration/validation-report.json
 
       - name: Stage 2 — Primary matched 15-pair competitive session (30 trials, uncontaminated)
+        id: stage2
         timeout-minutes: 39
         env:
           INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
@@ -175,15 +181,33 @@ jobs:
 
       - name: Validate Stage 2 primary bundle strictly (always runs)
         if: always()
+        env:
+          STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
         run: |
           set -euo pipefail
+          mkdir -p frontier11-evidence/stage2-primary
           if [ -f frontier11-evidence/stage2-primary/bundle.json ]; then
-            python3 frontier11-calc-repo/validator.py               frontier11-evidence/stage2-primary/bundle.json               --competitive               --json-out frontier11-evidence/stage2-primary/validation-report.json
+            if python3 frontier11-calc-repo/validator.py \
+              frontier11-evidence/stage2-primary/bundle.json \
+              --competitive \
+              --json-out frontier11-evidence/stage2-primary/validation-report.json; then
+              printf 'step_outcome=%s\nbundle=present\nvalidation=PASS\n' "$STAGE2_OUTCOME" \
+                > frontier11-evidence/stage2-primary/terminal-status.txt
+            else
+              rc=$?
+              printf 'step_outcome=%s\nbundle=present\nvalidation=FAILED\nexit_code=%s\n' \
+                "$STAGE2_OUTCOME" "$rc" > frontier11-evidence/stage2-primary/terminal-status.txt
+              exit "$rc"
+            fi
           else
-            echo "stage2-primary/bundle.json not created (Stage 1 or setup halted earlier)"
+            printf 'step_outcome=%s\nbundle=MISSING\nqualification=NOT_ESTABLISHED\n' \
+              "$STAGE2_OUTCOME" > frontier11-evidence/stage2-primary/terminal-status.txt
+            echo "stage2-primary/bundle.json missing; qualification not established"
+            exit 1
           fi
 
       - name: Stage 3 — Separate bounded diagnostic attribution pass (3 pairs, isolated)
+        id: stage3
         if: success() && inputs.run_stage3_diagnostics
         timeout-minutes: 8
         env:
@@ -191,7 +215,62 @@ jobs:
           INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
         run: |
           set -euo pipefail
-          python3 frontier11-calc-repo/runner.py             --inputs inputs             --assets assets             --fixture-evidence frontier11-evidence/fixture             --out frontier11-evidence/stage3-diagnostics             --pairs 3             --diagnostic-mode             --diagnostic-memory-stat-interval-ms 25             --expensive-bin inputs/instrumented/coding_agent_eval             --expensive-binary-sha256 "$INSTR_SHA256"             --expensive-instrumentation-commit "$INSTR_COMMIT"             --expensive-retain-work-disk             --cgroup-parent /sys/fs/cgroup/frontier11             --trial-timeout-s 180             --session-budget-s 420             --upload-reserve-s 60 || true
+          if python3 frontier11-calc-repo/runner.py \
+            --inputs inputs \
+            --assets assets \
+            --fixture-evidence frontier11-evidence/fixture \
+            --out frontier11-evidence/stage3-diagnostics \
+            --pairs 3 \
+            --diagnostic-mode \
+            --diagnostic-memory-stat-interval-ms 25 \
+            --expensive-bin inputs/instrumented/coding_agent_eval \
+            --expensive-binary-sha256 "$INSTR_SHA256" \
+            --expensive-instrumentation-commit "$INSTR_COMMIT" \
+            --expensive-retain-work-disk \
+            --cgroup-parent /sys/fs/cgroup/frontier11 \
+            --trial-timeout-s 180 \
+            --session-budget-s 420 \
+            --upload-reserve-s 60; then
+            printf 'status=PASS\nexit_code=0\n' \
+              > frontier11-evidence/stage3-diagnostics/terminal-status.txt
+          else
+            rc=$?
+            mkdir -p frontier11-evidence/stage3-diagnostics
+            printf 'status=FAILED\nexit_code=%s\nqualification=NOT_ESTABLISHED\n' "$rc" \
+              > frontier11-evidence/stage3-diagnostics/terminal-status.txt
+            echo "Stage 3 diagnostics failed with exit code $rc"
+            exit "$rc"
+          fi
+
+      - name: Record terminal qualification outcomes
+        if: always()
+        env:
+          STAGE1_OUTCOME: ${{ steps.stage1.outcome }}
+          STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
+          STAGE3_OUTCOME: ${{ steps.stage3.outcome }}
+          STAGE3_ENABLED: ${{ inputs.run_stage3_diagnostics }}
+        run: |
+          set -euo pipefail
+          mkdir -p frontier11-evidence/terminal
+          {
+            echo "stage1_step_outcome=$STAGE1_OUTCOME"
+            echo "stage2_step_outcome=$STAGE2_OUTCOME"
+            echo "stage3_step_outcome=$STAGE3_OUTCOME"
+            if [ -f frontier11-evidence/stage2-primary/terminal-status.txt ]; then
+              cat frontier11-evidence/stage2-primary/terminal-status.txt
+            else
+              echo "stage2_terminal_status=MISSING"
+              echo "qualification=NOT_ESTABLISHED"
+            fi
+            if [ -f frontier11-evidence/stage3-diagnostics/terminal-status.txt ]; then
+              cat frontier11-evidence/stage3-diagnostics/terminal-status.txt
+            elif [ "$STAGE3_ENABLED" = "true" ]; then
+              echo "stage3_terminal_status=NOT_REACHED_OR_RECEIPT_MISSING"
+              echo "qualification=NOT_ESTABLISHED"
+            else
+              echo "stage3_terminal_status=DISABLED_BY_INPUT"
+            fi
+          } | tee frontier11-evidence/terminal/qualification-status.txt
 
       - name: Upload Frontier XI v5.4 evidence bundle (always preserves all stages and failures)
         if: always()
