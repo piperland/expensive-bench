@@ -33,11 +33,79 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
 
-      - name: Verify KVM availability
+      - name: Prepare supported KVM access and capture host diagnostics
         run: |
-          gcc -O2 probe/kvm_probe.c -o /tmp/kvm_probe
-          /tmp/kvm_probe
+          set -euo pipefail
+          EVIDENCE_DIR=frontier11-evidence
+          mkdir -p "$EVIDENCE_DIR/preflight"
+          echo "preflight_status=RUNNING" > "$EVIDENCE_DIR/preflight/status.txt"
+          echo "commit=$GITHUB_SHA" >> "$EVIDENCE_DIR/preflight/status.txt"
+          { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; } 2>&1 | tee "$EVIDENCE_DIR/host.txt"
+          {
+            id
+            if [[ -e /dev/kvm ]]; then
+              ls -l /dev/kvm
+              stat -c "mode=%A owner=%U group=%G uid=%u gid=%g" /dev/kvm
+              if [[ -c /dev/kvm ]]; then echo "char_device=true"; else echo "char_device=false"; fi
+              if [[ -r /dev/kvm ]]; then echo "readable=true"; else echo "readable=false"; fi
+              if [[ -w /dev/kvm ]]; then echo "writable=true"; else echo "writable=false"; fi
+            else
+              echo "device_missing=true"
+            fi
+          } 2>&1 | tee "$EVIDENCE_DIR/preflight/kvm-device-before.txt"
+          if [[ ! -c /dev/kvm ]]; then
+            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo "reason=/dev/kvm is absent or not a character device" >> "$EVIDENCE_DIR/preflight/status.txt"
+            exit 1
+          fi
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            if sudo chgrp "$(id -gn)" /dev/kvm > "$EVIDENCE_DIR/preflight/kvm-permission-prep.log" 2>&1; then
+              :
+            else
+              rc=$?
+              echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
+              echo "reason=supported sudo chgrp /dev/kvm failed" >> "$EVIDENCE_DIR/preflight/status.txt"
+              echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+              exit "$rc"
+            fi
+            if sudo chmod g+rw /dev/kvm >> "$EVIDENCE_DIR/preflight/kvm-permission-prep.log" 2>&1; then
+              :
+            else
+              rc=$?
+              echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
+              echo "reason=supported sudo chmod /dev/kvm failed" >> "$EVIDENCE_DIR/preflight/status.txt"
+              echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+              exit "$rc"
+            fi
+          fi
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo "reason=/dev/kvm remains unreadable or unwritable after permitted setup" >> "$EVIDENCE_DIR/preflight/status.txt"
+            exit 1
+          fi
+          { ls -l /dev/kvm; stat -c "mode=%A owner=%U group=%G uid=%u gid=%g" /dev/kvm; } 2>&1 | tee "$EVIDENCE_DIR/preflight/kvm-device-after.txt"
+          if cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier11-kvm-probe > "$EVIDENCE_DIR/preflight/kvm-probe-build.log" 2>&1; then
+            :
+          else
+            rc=$?
+            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo "reason=KVM probe compilation failed" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+            exit "$rc"
+          fi
+          if timeout 15s /tmp/frontier11-kvm-probe > "$EVIDENCE_DIR/kvm.json" 2> "$EVIDENCE_DIR/preflight/kvm-probe.stderr.log"; then
+            cat "$EVIDENCE_DIR/kvm.json"
+            echo "preflight_status=PASS" >> "$EVIDENCE_DIR/preflight/status.txt"
+          else
+            rc=$?
+            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo "reason=KVM probe failed" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+            exit "$rc"
+          fi
 
       - name: Verify Frontier XI offline harness regressions
         run: |
@@ -131,4 +199,5 @@ jobs:
         with:
           name: frontier11-c9398b3f-calc-repo-paired-v5-4-${{ github.run_id }}
           path: frontier11-evidence
+          if-no-files-found: error
           retention-days: 30
