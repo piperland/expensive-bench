@@ -1,282 +1,228 @@
-name: Frontier VII c9398b3f coding-agent-only qualification v3
+name: Frontier XII c9398b3f three-arm hardware qualification
 
 on:
   workflow_dispatch:
-    inputs:
-      instrumented_bin_url:
-        description: "Founder-approved HTTPS URL to instrumented coding_agent_eval binary (binary-only delivery; never publish private source)"
-        required: true
-        type: string
-      instrumented_bin_sha256:
-        description: "Pinned 64-char SHA-256 digest of instrumented coding_agent_eval binary"
-        required: true
-        default: "16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803"
-        type: string
-      instrumentation_commit:
-        description: "Pinned 40-char commit of example-only instrumentation (distinct from frozen c9398b3f)"
-        required: true
-        default: "f5f5954c45a46c21f769f616594cad1250677a89"
-        type: string
-      run_stage3_diagnostics:
-        description: "Run separate bounded 3-pair diagnostic attribution pass after Stage 2"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  frontier11-calc-repo-paired-v54:
+  frontier-xii-three-arm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 80
     steps:
-      - name: Checkout repository
+      - name: Checkout repository without persisted credentials
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
 
       - name: Prepare supported KVM access and capture host diagnostics
+        shell: bash
         run: |
           set -euo pipefail
-          EVIDENCE_DIR=frontier11-evidence
+          EVIDENCE_DIR=frontier12-evidence
           mkdir -p "$EVIDENCE_DIR/preflight"
-          echo "preflight_status=RUNNING" > "$EVIDENCE_DIR/preflight/status.txt"
-          echo "commit=$GITHUB_SHA" >> "$EVIDENCE_DIR/preflight/status.txt"
+          printf 'preflight_status=RUNNING\ncommit=%s\n' "$GITHUB_SHA" > "$EVIDENCE_DIR/preflight/status.txt"
           { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; } 2>&1 | tee "$EVIDENCE_DIR/host.txt"
           {
             id
             if [[ -e /dev/kvm ]]; then
               ls -l /dev/kvm
-              stat -c "mode=%A owner=%U group=%G uid=%u gid=%g" /dev/kvm
-              if [[ -c /dev/kvm ]]; then echo "char_device=true"; else echo "char_device=false"; fi
-              if [[ -r /dev/kvm ]]; then echo "readable=true"; else echo "readable=false"; fi
-              if [[ -w /dev/kvm ]]; then echo "writable=true"; else echo "writable=false"; fi
+              stat -c 'mode=%A owner=%U group=%G uid=%u gid=%g' /dev/kvm
+              [[ -c /dev/kvm ]] && echo 'char_device=true' || echo 'char_device=false'
+              [[ -r /dev/kvm ]] && echo 'readable=true' || echo 'readable=false'
+              [[ -w /dev/kvm ]] && echo 'writable=true' || echo 'writable=false'
             else
-              echo "device_missing=true"
+              echo 'device_missing=true'
             fi
           } 2>&1 | tee "$EVIDENCE_DIR/preflight/kvm-device-before.txt"
           if [[ ! -c /dev/kvm ]]; then
-            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
-            echo "reason=/dev/kvm is absent or not a character device" >> "$EVIDENCE_DIR/preflight/status.txt"
+            printf 'preflight_status=HOST_BLOCKED\nreason=/dev/kvm is absent or not a character device\n' >> "$EVIDENCE_DIR/preflight/status.txt"
             exit 1
           fi
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            if sudo chgrp "$(id -gn)" /dev/kvm > "$EVIDENCE_DIR/preflight/kvm-permission-prep.log" 2>&1; then
+            if sudo chgrp "$(id -gn)" /dev/kvm > "$EVIDENCE_DIR/preflight/kvm-permission-prep.log" 2>&1 && sudo chmod g+rw /dev/kvm >> "$EVIDENCE_DIR/preflight/kvm-permission-prep.log" 2>&1; then
               :
             else
               rc=$?
-              echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
-              echo "reason=supported sudo chgrp /dev/kvm failed" >> "$EVIDENCE_DIR/preflight/status.txt"
-              echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
-              exit "$rc"
-            fi
-            if sudo chmod g+rw /dev/kvm >> "$EVIDENCE_DIR/preflight/kvm-permission-prep.log" 2>&1; then
-              :
-            else
-              rc=$?
-              echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
-              echo "reason=supported sudo chmod /dev/kvm failed" >> "$EVIDENCE_DIR/preflight/status.txt"
-              echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+              printf 'preflight_status=HOST_BLOCKED\nreason=permitted KVM group setup failed\nexit_code=%s\n' "$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
               exit "$rc"
             fi
           fi
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
-            echo "reason=/dev/kvm remains unreadable or unwritable after permitted setup" >> "$EVIDENCE_DIR/preflight/status.txt"
+            printf 'preflight_status=HOST_BLOCKED\nreason=/dev/kvm remains unreadable or unwritable\n' >> "$EVIDENCE_DIR/preflight/status.txt"
             exit 1
           fi
-          { ls -l /dev/kvm; stat -c "mode=%A owner=%U group=%G uid=%u gid=%g" /dev/kvm; } 2>&1 | tee "$EVIDENCE_DIR/preflight/kvm-device-after.txt"
-          if cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier11-kvm-probe > "$EVIDENCE_DIR/preflight/kvm-probe-build.log" 2>&1; then
-            :
-          else
+          { ls -l /dev/kvm; stat -c 'mode=%A owner=%U group=%G uid=%u gid=%g' /dev/kvm; } 2>&1 | tee "$EVIDENCE_DIR/preflight/kvm-device-after.txt"
+          if cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier12-kvm-probe > "$EVIDENCE_DIR/preflight/kvm-probe-build.log" 2>&1; then :; else
             rc=$?
-            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
-            echo "reason=KVM probe compilation failed" >> "$EVIDENCE_DIR/preflight/status.txt"
-            echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+            printf 'preflight_status=HOST_BLOCKED\nreason=KVM probe compilation failed\nexit_code=%s\n' "$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
             exit "$rc"
           fi
-          if timeout 15s /tmp/frontier11-kvm-probe > "$EVIDENCE_DIR/kvm.json" 2> "$EVIDENCE_DIR/preflight/kvm-probe.stderr.log"; then
+          if timeout 15s /tmp/frontier12-kvm-probe > "$EVIDENCE_DIR/kvm.json" 2> "$EVIDENCE_DIR/preflight/kvm-probe.stderr.log"; then
             cat "$EVIDENCE_DIR/kvm.json"
-            echo "preflight_status=PASS" >> "$EVIDENCE_DIR/preflight/status.txt"
+            echo 'preflight_status=PASS' >> "$EVIDENCE_DIR/preflight/status.txt"
           else
             rc=$?
-            echo "preflight_status=HOST_BLOCKED" >> "$EVIDENCE_DIR/preflight/status.txt"
-            echo "reason=KVM probe failed" >> "$EVIDENCE_DIR/preflight/status.txt"
-            echo "exit_code=$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
+            printf 'preflight_status=HOST_BLOCKED\nreason=KVM probe failed\nexit_code=%s\n' "$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
             exit "$rc"
           fi
 
-      - name: Verify Frontier XI offline harness regressions
+      - name: Run inherited 49 regressions and Frontier XII contract tests
+        shell: bash
         run: |
+          set -euo pipefail
           python3 frontier11-calc-repo/test_frontier11.py
+          python3 frontier12-calc-repo/test_frontier12.py
 
-      - name: Configure delegated cgroup v2 subtree for Frontier XI trials
+      - name: Configure delegated cgroup v2 subtree
+        shell: bash
         run: |
           set -euo pipefail
-          PARENT="/sys/fs/cgroup/frontier11"
+          PARENT=/sys/fs/cgroup/frontier11
           sudo mkdir -p "$PARENT"
-          echo "+cpu +memory +io" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
-          echo "+cpu +memory +io" | sudo tee "$PARENT/cgroup.subtree_control" >/dev/null
+          echo '+cpu +memory +io' | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          echo '+cpu +memory +io' | sudo tee "$PARENT/cgroup.subtree_control" >/dev/null
           sudo chown "$(id -u):$(id -g)" "$PARENT" "$PARENT/cgroup.subtree_control" "$PARENT/cgroup.procs" "$PARENT/cgroup.controllers"
-          echo "Parent controllers: $(cat "$PARENT/cgroup.controllers")"
-          echo "Parent subtree_control: $(cat "$PARENT/cgroup.subtree_control")"
+          printf 'controllers=%s\nsubtree_control=%s\n' "$(cat "$PARENT/cgroup.controllers")" "$(cat "$PARENT/cgroup.subtree_control")" | tee frontier12-evidence/preflight/cgroup.txt
 
-      - name: Fetch pinned Firecracker, kernel, comparison fixture, and founder-approved instrumented binary
-        env:
-          INSTR_URL: ${{ inputs.instrumented_bin_url }}
-          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
-          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+      - name: Fetch pinned workload inputs and both approved Expensive binaries
+        shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$INSTR_URL" ]; then
-            echo "ERROR: instrumented_bin_url is required (no silent fallback to frozen archive)" >&2
-            exit 1
-          fi
           python3 frontier7-c9398b3f/handoff.py qualification inputs
-          mkdir -p inputs/instrumented
+          mkdir -p inputs/original inputs/optimized
           python3 bench/fetch.py --out assets --version v1.18.0 \
             --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188 \
             --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4 \
             --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
-            | tee frontier11-evidence/artifacts.json
-          curl -fsSL --retry 3 "$INSTR_URL" -o inputs/instrumented/coding_agent_eval
-          chmod 0755 inputs/instrumented/coding_agent_eval
-          ACTUAL_SHA="$(sha256sum inputs/instrumented/coding_agent_eval | awk '{print $1}')"
-          if [ "$ACTUAL_SHA" != "$INSTR_SHA256" ]; then
-            echo "ERROR: instrumented binary SHA-256 mismatch: actual=$ACTUAL_SHA expected=$INSTR_SHA256" >&2
-            exit 1
-          fi
-          echo "Verified instrumented coding_agent_eval sha256=$ACTUAL_SHA commit=$INSTR_COMMIT"
+            | tee frontier12-evidence/artifacts.json
+          curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
+            https://github.com/piperland/expensive-bench/releases/download/qualification-xi-v5.4-db35ef09/coding_agent_eval \
+            --output inputs/original/coding_agent_eval
+          curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
+            https://github.com/piperland/expensive-bench/releases/download/qualification-xii.1-1d9a990e/coding_agent_eval \
+            --output inputs/optimized/coding_agent_eval
+          chmod 0755 inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval
+          printf '%s  %s\n' 16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803 inputs/original/coding_agent_eval | sha256sum -c -
+          printf '%s  %s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17 inputs/optimized/coding_agent_eval | sha256sum -c -
+          test "$(stat -c %s inputs/original/coding_agent_eval)" = 960360
+          test "$(stat -c %s inputs/optimized/coding_agent_eval)" = 969232
+          {
+            printf 'original_instrumentation_commit=%s\n' f5f5954c45a46c21f769f616594cad1250677a89
+            printf 'original_binary_sha256=%s\n' 16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803
+            printf 'optimized_instrumentation_commit=%s\n' 1d9a990e6290f3fa3bf346d078b80a054acdb540
+            printf 'optimized_binary_sha256=%s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17
+            printf 'frozen_engine_commit=%s\n' c9398b3f6c0bece567a572d0d675504128f711a4
+          } > frontier12-evidence/arm-identities.txt
+          sha256sum inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval | tee frontier12-evidence/arm-binary-sha256.txt
 
-      - name: Build deterministic immutable session agent.ext4 fixture
+      - name: Build and verify deterministic immutable session fixture
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p frontier11-evidence/fixture
-          bash frontier/build-fixture.sh inputs/agent.ext4 frontier11-evidence/fixture 2>&1 | tee frontier11-evidence/fixture-build.log
+          mkdir -p frontier12-evidence/fixture
+          bash frontier/build-fixture.sh inputs/agent.ext4 frontier12-evidence/fixture 2>&1 | tee frontier12-evidence/fixture-build.log
           chmod 0444 inputs/agent.ext4
-          sha256sum -c frontier11-evidence/fixture/fixture.sha256
-          cat frontier11-evidence/fixture/fixture-packages.json
+          sha256sum -c frontier12-evidence/fixture/fixture.sha256
+          cat frontier12-evidence/fixture/fixture-packages.json
 
-      - name: Stage 1 — Integration & independent persistence qualification gate (1 pair = 2 trials)
+      - name: Stage 1 — Integration and persistence triplet (3 trials)
         id: stage1
-        timeout-minutes: 6
-        env:
-          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
-          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+        timeout-minutes: 13
+        shell: bash
         run: |
           set -euo pipefail
-          python3 frontier11-calc-repo/runner.py             --inputs inputs             --assets assets             --fixture-evidence frontier11-evidence/fixture             --out frontier11-evidence/stage1-integration             --pairs 1             --stage1-qualification             --expensive-bin inputs/instrumented/coding_agent_eval             --expensive-binary-sha256 "$INSTR_SHA256"             --expensive-instrumentation-commit "$INSTR_COMMIT"             --expensive-retain-work-disk             --cgroup-parent /sys/fs/cgroup/frontier11             --trial-timeout-s 180             --session-budget-s 300             --upload-reserve-s 60
-          python3 frontier11-calc-repo/validator.py             frontier11-evidence/stage1-integration/bundle.json             --stage1-qualification             --json-out frontier11-evidence/stage1-integration/validation-report.json
+          python3 frontier12-calc-repo/runner.py --inputs inputs --assets assets \
+            --fixture-evidence frontier12-evidence/fixture --out frontier12-evidence/stage1 \
+            --three-arm --qualification-stage stage1 --pairs 1 --competitive \
+            --original-expensive-bin inputs/original/coding_agent_eval \
+            --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
+            --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
+            --session-budget-s 720 --upload-reserve-s 60
+          python3 frontier12-calc-repo/three_arm_contract.py frontier12-evidence/stage1/bundle.json \
+            --json-out frontier12-evidence/stage1/validation-report.json
 
-      - name: Stage 2 — Primary matched 15-pair competitive session (30 trials, uncontaminated)
+      - name: Stage 2 — Primary balanced 18-triplet session (54 trials)
         id: stage2
-        timeout-minutes: 39
-        env:
-          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
-          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+        timeout-minutes: 47
+        shell: bash
         run: |
           set -euo pipefail
-          python3 frontier11-calc-repo/runner.py             --inputs inputs             --assets assets             --fixture-evidence frontier11-evidence/fixture             --out frontier11-evidence/stage2-primary             --pairs 15             --competitive             --expensive-bin inputs/instrumented/coding_agent_eval             --expensive-binary-sha256 "$INSTR_SHA256"             --expensive-instrumentation-commit "$INSTR_COMMIT"             --expensive-retain-work-disk             --cgroup-parent /sys/fs/cgroup/frontier11             --trial-timeout-s 180             --session-budget-s 2280             --upload-reserve-s 420
+          python3 frontier12-calc-repo/runner.py --inputs inputs --assets assets \
+            --fixture-evidence frontier12-evidence/fixture --out frontier12-evidence/stage2-primary \
+            --three-arm --qualification-stage primary --pairs 18 --competitive \
+            --original-expensive-bin inputs/original/coding_agent_eval \
+            --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
+            --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
+            --session-budget-s 2700 --upload-reserve-s 420
 
-      - name: Validate Stage 2 primary bundle strictly (always runs)
+      - name: Independently validate Stage 2 and preserve terminal status
         if: always()
         env:
           STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p frontier11-evidence/stage2-primary
-          if [ -f frontier11-evidence/stage2-primary/bundle.json ]; then
-            if python3 frontier11-calc-repo/validator.py \
-              frontier11-evidence/stage2-primary/bundle.json \
-              --competitive \
-              --json-out frontier11-evidence/stage2-primary/validation-report.json; then
-              printf 'step_outcome=%s\nbundle=present\nvalidation=PASS\n' "$STAGE2_OUTCOME" \
-                > frontier11-evidence/stage2-primary/terminal-status.txt
+          mkdir -p frontier12-evidence/stage2-primary
+          if [[ -f frontier12-evidence/stage2-primary/bundle.json ]]; then
+            if python3 frontier12-calc-repo/three_arm_contract.py frontier12-evidence/stage2-primary/bundle.json \
+              --json-out frontier12-evidence/stage2-primary/validation-report.json; then
+              printf 'step_outcome=%s\nbundle=present\nvalidation=PASS\n' "$STAGE2_OUTCOME" > frontier12-evidence/stage2-primary/terminal-status.txt
             else
               rc=$?
-              printf 'step_outcome=%s\nbundle=present\nvalidation=FAILED\nexit_code=%s\n' \
-                "$STAGE2_OUTCOME" "$rc" > frontier11-evidence/stage2-primary/terminal-status.txt
+              printf 'step_outcome=%s\nbundle=present\nvalidation=FAILED\nexit_code=%s\nqualification=NOT_ESTABLISHED\n' \
+                "$STAGE2_OUTCOME" "$rc" > frontier12-evidence/stage2-primary/terminal-status.txt
               exit "$rc"
             fi
           else
-            printf 'step_outcome=%s\nbundle=MISSING\nqualification=NOT_ESTABLISHED\n' \
-              "$STAGE2_OUTCOME" > frontier11-evidence/stage2-primary/terminal-status.txt
-            echo "stage2-primary/bundle.json missing; qualification not established"
+            printf 'step_outcome=%s\nbundle=MISSING\nqualification=NOT_ESTABLISHED\n' "$STAGE2_OUTCOME" \
+              > frontier12-evidence/stage2-primary/terminal-status.txt
             exit 1
           fi
 
-      - name: Stage 3 — Separate bounded diagnostic attribution pass (3 pairs, isolated)
+      - name: Stage 3 — Separate diagnostic triplets (9 trials)
         id: stage3
-        if: success() && inputs.run_stage3_diagnostics
-        timeout-minutes: 8
-        env:
-          INSTR_SHA256: ${{ inputs.instrumented_bin_sha256 }}
-          INSTR_COMMIT: ${{ inputs.instrumentation_commit }}
+        if: success()
+        timeout-minutes: 13
+        shell: bash
         run: |
           set -euo pipefail
-          if python3 frontier11-calc-repo/runner.py \
-            --inputs inputs \
-            --assets assets \
-            --fixture-evidence frontier11-evidence/fixture \
-            --out frontier11-evidence/stage3-diagnostics \
-            --pairs 3 \
-            --diagnostic-mode \
+          python3 frontier12-calc-repo/runner.py --inputs inputs --assets assets \
+            --fixture-evidence frontier12-evidence/fixture --out frontier12-evidence/stage3-diagnostics \
+            --three-arm --qualification-stage diagnostic --pairs 3 --competitive --diagnostic-mode \
             --diagnostic-memory-stat-interval-ms 25 \
-            --expensive-bin inputs/instrumented/coding_agent_eval \
-            --expensive-binary-sha256 "$INSTR_SHA256" \
-            --expensive-instrumentation-commit "$INSTR_COMMIT" \
-            --expensive-retain-work-disk \
-            --cgroup-parent /sys/fs/cgroup/frontier11 \
-            --trial-timeout-s 180 \
-            --session-budget-s 420 \
-            --upload-reserve-s 60; then
-            printf 'status=PASS\nexit_code=0\n' \
-              > frontier11-evidence/stage3-diagnostics/terminal-status.txt
-          else
-            rc=$?
-            mkdir -p frontier11-evidence/stage3-diagnostics
-            printf 'status=FAILED\nexit_code=%s\nqualification=NOT_ESTABLISHED\n' "$rc" \
-              > frontier11-evidence/stage3-diagnostics/terminal-status.txt
-            echo "Stage 3 diagnostics failed with exit code $rc"
-            exit "$rc"
-          fi
+            --original-expensive-bin inputs/original/coding_agent_eval \
+            --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
+            --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
+            --session-budget-s 720 --upload-reserve-s 60
+          python3 frontier12-calc-repo/three_arm_contract.py frontier12-evidence/stage3-diagnostics/bundle.json \
+            --json-out frontier12-evidence/stage3-diagnostics/validation-report.json
 
-      - name: Record terminal qualification outcomes
+      - name: Record all stage outcomes and missing evidence explicitly
         if: always()
         env:
           STAGE1_OUTCOME: ${{ steps.stage1.outcome }}
           STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
           STAGE3_OUTCOME: ${{ steps.stage3.outcome }}
-          STAGE3_ENABLED: ${{ inputs.run_stage3_diagnostics }}
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p frontier11-evidence/terminal
+          mkdir -p frontier12-evidence/terminal
           {
-            echo "stage1_step_outcome=$STAGE1_OUTCOME"
-            echo "stage2_step_outcome=$STAGE2_OUTCOME"
-            echo "stage3_step_outcome=$STAGE3_OUTCOME"
-            if [ -f frontier11-evidence/stage2-primary/terminal-status.txt ]; then
-              cat frontier11-evidence/stage2-primary/terminal-status.txt
-            else
-              echo "stage2_terminal_status=MISSING"
-              echo "qualification=NOT_ESTABLISHED"
-            fi
-            if [ -f frontier11-evidence/stage3-diagnostics/terminal-status.txt ]; then
-              cat frontier11-evidence/stage3-diagnostics/terminal-status.txt
-            elif [ "$STAGE3_ENABLED" = "true" ]; then
-              echo "stage3_terminal_status=NOT_REACHED_OR_RECEIPT_MISSING"
-              echo "qualification=NOT_ESTABLISHED"
-            else
-              echo "stage3_terminal_status=DISABLED_BY_INPUT"
-            fi
-          } | tee frontier11-evidence/terminal/qualification-status.txt
+            printf 'stage1_step_outcome=%s\n' "$STAGE1_OUTCOME"
+            if [[ -f frontier12-evidence/stage1/bundle.json ]]; then echo 'stage1_bundle=present'; else echo 'stage1_bundle=MISSING qualification=NOT_ESTABLISHED'; fi
+            printf 'stage2_step_outcome=%s\n' "$STAGE2_OUTCOME"
+            if [[ -f frontier12-evidence/stage2-primary/terminal-status.txt ]]; then cat frontier12-evidence/stage2-primary/terminal-status.txt; else echo 'stage2_terminal_status=MISSING qualification=NOT_ESTABLISHED'; fi
+            printf 'stage3_step_outcome=%s\n' "$STAGE3_OUTCOME"
+            if [[ -f frontier12-evidence/stage3-diagnostics/bundle.json ]]; then echo 'stage3_bundle=present'; else echo 'stage3_terminal_status=NOT_REACHED_OR_BUNDLE_MISSING qualification=NOT_ESTABLISHED'; fi
+          } | tee frontier12-evidence/terminal/qualification-status.txt
 
-      - name: Upload Frontier XI v5.4 evidence bundle (always preserves all stages and failures)
+      - name: Upload original Frontier XII evidence bundle
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: frontier11-c9398b3f-calc-repo-paired-v5-4-${{ github.run_id }}
-          path: frontier11-evidence
+          name: frontier-xii-c9398b3f-three-arm-${{ github.run_id }}
+          path: frontier12-evidence
           if-no-files-found: error
           retention-days: 30
