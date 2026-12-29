@@ -1,4 +1,4 @@
-name: Frontier XII c9398b3f three-arm hardware qualification
+name: Frontier XIII.1 c9398b3f three-arm hardware qualification
 
 on:
   workflow_dispatch:
@@ -7,23 +7,32 @@ permissions:
   contents: read
 
 jobs:
-  frontier-xii-three-arm:
+  frontier-xiii1-three-arm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 90
     steps:
+      - name: Initialize evidence directory before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p frontier13-evidence/preflight frontier13-evidence/terminal
+          printf 'workflow_status=INITIALIZING\ncommit=%s\n' "$GITHUB_SHA" > frontier13-evidence/preflight/status.txt
+
       - name: Checkout repository without persisted credentials
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
           fetch-depth: 0
+          clean: false
 
       - name: Prepare supported KVM access and capture host diagnostics
+        id: kvm
         shell: bash
         run: |
           set -euo pipefail
-          EVIDENCE_DIR=frontier12-evidence
+          EVIDENCE_DIR=frontier13-evidence
           mkdir -p "$EVIDENCE_DIR/preflight"
-          printf 'preflight_status=RUNNING\ncommit=%s\n' "$GITHUB_SHA" > "$EVIDENCE_DIR/preflight/status.txt"
+          printf 'preflight_status=KVM_PROBE_RUNNING\ncommit=%s\n' "$GITHUB_SHA" > "$EVIDENCE_DIR/preflight/status.txt"
           { echo "Commit: $GITHUB_SHA"; uname -a; lscpu; free -m; } 2>&1 | tee "$EVIDENCE_DIR/host.txt"
           {
             id
@@ -55,32 +64,45 @@ jobs:
             exit 1
           fi
           { ls -l /dev/kvm; stat -c 'mode=%A owner=%U group=%G uid=%u gid=%g' /dev/kvm; } 2>&1 | tee "$EVIDENCE_DIR/preflight/kvm-device-after.txt"
-          if cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier12-kvm-probe > "$EVIDENCE_DIR/preflight/kvm-probe-build.log" 2>&1; then :; else
+          if cc -std=c11 -O2 -Wall -Wextra -Werror probe/kvm_probe.c -o /tmp/frontier13-kvm-probe > "$EVIDENCE_DIR/preflight/kvm-probe-build.log" 2>&1; then :; else
             rc=$?
             printf 'preflight_status=HOST_BLOCKED\nreason=KVM probe compilation failed\nexit_code=%s\n' "$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
             exit "$rc"
           fi
-          if timeout 15s /tmp/frontier12-kvm-probe > "$EVIDENCE_DIR/kvm.json" 2> "$EVIDENCE_DIR/preflight/kvm-probe.stderr.log"; then
+          if timeout 15s /tmp/frontier13-kvm-probe > "$EVIDENCE_DIR/kvm.json" 2> "$EVIDENCE_DIR/preflight/kvm-probe.stderr.log"; then
             cat "$EVIDENCE_DIR/kvm.json"
-            echo 'preflight_status=PASS' >> "$EVIDENCE_DIR/preflight/status.txt"
+            printf 'preflight_status=KVM_PROBE_PASS\ncommit=%s\n' "$GITHUB_SHA" > "$EVIDENCE_DIR/preflight/status.txt"
           else
             rc=$?
             printf 'preflight_status=HOST_BLOCKED\nreason=KVM probe failed\nexit_code=%s\n' "$rc" >> "$EVIDENCE_DIR/preflight/status.txt"
             exit "$rc"
           fi
 
-      - name: Run historical Frontier XI and current Frontier XII regression gates
+      - name: Run historical XI, historical XII, and current XIII regression gates
         id: regression
         shell: bash
         run: |
           set -euo pipefail
-          HISTORICAL_XI_DIR="$RUNNER_TEMP/frontier-xi-v542"
+          HISTORICAL_XI_DIR="$RUNNER_TEMP/frontier-xi-e53e66a"
+          HISTORICAL_XII_DIR="$RUNNER_TEMP/frontier-xii-44dd2c3"
+          cleanup_worktrees() {
+            git worktree remove --force "$HISTORICAL_XI_DIR" >/dev/null 2>&1 || true
+            git worktree remove --force "$HISTORICAL_XII_DIR" >/dev/null 2>&1 || true
+          }
+          trap cleanup_worktrees EXIT
+
           git worktree add --detach "$HISTORICAL_XI_DIR" e53e66a067eb225aa3b5906fe32bdf02b1e64176
           test "$(git -C "$HISTORICAL_XI_DIR" rev-parse HEAD^{tree})" = 5029d1d948282543df0873aa3c4cad831a5e0bf0
-          python3 "$HISTORICAL_XI_DIR/frontier11-calc-repo/test_frontier11.py"
-          python3 frontier12-calc-repo/test_frontier12.py
+          python3 "$HISTORICAL_XI_DIR/frontier11-calc-repo/test_frontier11.py" 2>&1 | tee frontier13-evidence/preflight/historical-xi-tests.log
+
+          git worktree add --detach "$HISTORICAL_XII_DIR" 44dd2c3db2ed505bd2c2c005099aa9b40ed43707
+          test "$(git -C "$HISTORICAL_XII_DIR" rev-parse HEAD^{tree})" = 4875ebaff881bc02b2472bb6098bd41c672222d7
+          python3 "$HISTORICAL_XII_DIR/frontier12-calc-repo/test_frontier12.py" 2>&1 | tee frontier13-evidence/preflight/historical-xii-tests.log
+
+          python3 frontier13-calc-repo/test_frontier13.py 2>&1 | tee frontier13-evidence/preflight/current-xiii-tests.log
 
       - name: Configure delegated cgroup v2 subtree
+        id: cgroup
         shell: bash
         run: |
           set -euo pipefail
@@ -89,48 +111,295 @@ jobs:
           echo '+cpu +memory +io' | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
           echo '+cpu +memory +io' | sudo tee "$PARENT/cgroup.subtree_control" >/dev/null
           sudo chown "$(id -u):$(id -g)" "$PARENT" "$PARENT/cgroup.subtree_control" "$PARENT/cgroup.procs" "$PARENT/cgroup.controllers"
-          printf 'controllers=%s\nsubtree_control=%s\n' "$(cat "$PARENT/cgroup.controllers")" "$(cat "$PARENT/cgroup.subtree_control")" | tee frontier12-evidence/preflight/cgroup.txt
+          printf 'controllers=%s\nsubtree_control=%s\n' "$(cat "$PARENT/cgroup.controllers")" "$(cat "$PARENT/cgroup.subtree_control")" | tee frontier13-evidence/preflight/cgroup.txt
 
-      - name: Fetch pinned workload inputs and both approved Expensive binaries
+      - name: Fetch pinned workload, Firecracker, binaries, and qualification archives
+        id: artifacts
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p assets frontier13-evidence/artifacts
           python3 frontier7-c9398b3f/handoff.py qualification inputs
-          mkdir -p inputs/original inputs/optimized
+          mkdir -p inputs/original inputs/optimized inputs/diagnostic-baseline
           python3 bench/fetch.py --out assets --version v1.18.0 \
             --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188 \
             --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4 \
             --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
-            | tee frontier12-evidence/artifacts.json
-          curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
-            https://github.com/piperland/expensive-bench/releases/download/qualification-xi-v5.4-db35ef09/coding_agent_eval \
-            --output inputs/original/coding_agent_eval
+            | tee frontier13-evidence/artifacts/firecracker-and-kernel.json
+
           curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
             https://github.com/piperland/expensive-bench/releases/download/qualification-xii.1-1d9a990e/coding_agent_eval \
-            --output inputs/optimized/coding_agent_eval
-          chmod 0755 inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval
-          printf '%s  %s\n' 16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803 inputs/original/coding_agent_eval | sha256sum -c -
-          printf '%s  %s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17 inputs/optimized/coding_agent_eval | sha256sum -c -
-          test "$(stat -c %s inputs/original/coding_agent_eval)" = 960360
-          test "$(stat -c %s inputs/optimized/coding_agent_eval)" = 969232
-          {
-            printf 'original_instrumentation_commit=%s\n' f5f5954c45a46c21f769f616594cad1250677a89
-            printf 'original_binary_sha256=%s\n' 16bb54ed51685c78b1a4cbf533c3365a34068e70e8d8b7b05c21fd8b1bcca803
-            printf 'optimized_instrumentation_commit=%s\n' 1d9a990e6290f3fa3bf346d078b80a054acdb540
-            printf 'optimized_binary_sha256=%s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17
-            printf 'frozen_engine_commit=%s\n' c9398b3f6c0bece567a572d0d675504128f711a4
-          } > frontier12-evidence/arm-identities.txt
-          sha256sum inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval | tee frontier12-evidence/arm-binary-sha256.txt
+            --output inputs/original/coding_agent_eval
+          printf '%s  %s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17 inputs/original/coding_agent_eval | sha256sum -c -
+          test "$(stat -c %s inputs/original/coding_agent_eval)" = 969232
 
-      - name: Build and verify deterministic immutable session fixture
+          python3 - frontier13-evidence/artifacts/xiii-release.json <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          release = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = {
+              "coding_agent_eval-optimized": ("sha256:e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6", 1260648),
+              "coding_agent_eval-profiling-only": ("sha256:72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd", 1003960),
+              "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": ("sha256:94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c", 2937805),
+              "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": ("sha256:5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092", 3205268),
+          }
+          if release.get("tag_name") != "qualification-xiii.1-dab86576" or release.get("draft") is not False or release.get("prerelease") is not True:
+              raise SystemExit("XIII.1 release tag or prerelease metadata mismatch")
+          assets = release.get("assets", [])
+          if len(assets) != len(expected) or {asset.get("name") for asset in assets} != set(expected):
+              raise SystemExit("XIII.1 release asset membership mismatch")
+          for asset in assets:
+              digest, size = expected[asset["name"]]
+              if asset.get("digest") != digest or asset.get("size") != size or not asset.get("browser_download_url"):
+                  raise SystemExit(f"XIII.1 release metadata mismatch for {asset['name']}")
+          print("XIII.1 release metadata and exact four-asset allowlist verified")
+          PY
+          download_asset_by_sha() {
+            local expected_sha="$1"
+            local expected_size="$2"
+            local output_path="$3"
+            local asset_info
+            local asset_url
+            local reported_size
+            asset_info="$(python3 - "$expected_sha" frontier13-evidence/artifacts/xiii-release.json <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          expected = "sha256:" + sys.argv[1]
+          release = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+          matches = [asset for asset in release.get("assets", []) if asset.get("digest") == expected]
+          if (len(matches) != 1 or not matches[0].get("browser_download_url")
+                  or type(matches[0].get("size")) is not int or matches[0]["size"] <= 0):
+              raise SystemExit(f"expected exactly one XIII release asset with digest and size {expected}; found {len(matches)}")
+          print(matches[0]["browser_download_url"] + "\t" + str(matches[0]["size"]))
+          PY
+          )"
+            IFS=$'\t' read -r asset_url reported_size <<< "$asset_info"
+            if [[ "$reported_size" != "$expected_size" ]]; then
+              echo "published asset size mismatch: expected=$expected_size reported=$reported_size" >&2
+              return 1
+            fi
+            curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
+              "$asset_url" --output "$output_path"
+            printf '%s  %s\n' "$expected_sha" "$output_path" | sha256sum -c -
+            test "$(stat -c %s "$output_path")" = "$expected_size"
+          }
+          download_asset_by_sha e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6 1260648 inputs/optimized/coding_agent_eval
+          download_asset_by_sha 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd 1003960 inputs/diagnostic-baseline/coding_agent_eval
+          chmod 0755 inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval
+          {
+            printf 'primary_A_release=qualification-xii.1-1d9a990e/coding_agent_eval\n'
+            printf 'primary_A_sha256=%s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17
+            printf 'primary_A_size_bytes=%s\n' "$(stat -c %s inputs/original/coding_agent_eval)"
+            printf 'primary_B_release=qualification-xiii.1-dab86576\n'
+            printf 'primary_B_sha256=%s\n' e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6
+            printf 'primary_B_size_bytes=%s\n' "$(stat -c %s inputs/optimized/coding_agent_eval)"
+            printf 'diagnostic_profile_baseline_release=qualification-xiii.1-dab86576\n'
+            printf 'diagnostic_profile_baseline_sha256=%s\n' 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd
+            printf 'diagnostic_profile_baseline_size_bytes=%s\n' "$(stat -c %s inputs/diagnostic-baseline/coding_agent_eval)"
+          } | tee frontier13-evidence/artifacts/arm-identities.txt
+          sha256sum inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval \
+            | tee frontier13-evidence/artifacts/arm-binary-sha256.txt
+
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
+            https://github.com/piperland/expensive-bench/releases/download/qualification-xiii.1-dab86576/expensive-kvm-qualification-x86_64-no-kernel.tar.gz \
+            --output frontier13-evidence/artifacts/qualification-gnu.tar.gz
+          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
+            https://github.com/piperland/expensive-bench/releases/download/qualification-xiii.1-dab86576/expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz \
+            --output frontier13-evidence/artifacts/qualification-musl.tar.gz
+          printf '%s  %s\n' 94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c frontier13-evidence/artifacts/qualification-gnu.tar.gz | sha256sum -c -
+          printf '%s  %s\n' 5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092 frontier13-evidence/artifacts/qualification-musl.tar.gz | sha256sum -c -
+          test "$(stat -c %s frontier13-evidence/artifacts/qualification-gnu.tar.gz)" = 2937805
+          test "$(stat -c %s frontier13-evidence/artifacts/qualification-musl.tar.gz)" = 3205268
+
+          extract_qualification_archive() {
+            local archive="$1"
+            local expected_sha="$2"
+            local target="$3"
+            local destination="$4"
+            python3 - "$archive" "$expected_sha" "$target" "$destination" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+
+          archive = pathlib.Path(sys.argv[1])
+          expected_archive_sha = sys.argv[2]
+          expected_target = sys.argv[3]
+          destination = pathlib.Path(sys.argv[4])
+          expected_files = {
+              "kvm_integration", "adversarial", "vertical_slice",
+              "initramfs.cpio.gz", "disk.ext4", "expensive",
+          }
+          with archive.open("rb") as stream:
+              actual_archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+          if actual_archive_sha != expected_archive_sha:
+              raise SystemExit(f"archive digest mismatch: {archive}")
+          destination.mkdir(parents=True, exist_ok=False)
+          seen = set()
+          with tarfile.open(archive, "r|gz") as source:
+              for member in source:
+                  cap = 131072 if member.name == "manifest.json" else 32 * 1024 * 1024
+                  allowed = expected_files | {"manifest.json"}
+                  if (member.name not in allowed or member.name in seen or not member.isfile()
+                          or not 0 < member.size <= cap):
+                      raise SystemExit(f"invalid qualification archive member: {member.name}")
+                  incoming = source.extractfile(member)
+                  if incoming is None:
+                      raise SystemExit(f"unreadable archive member: {member.name}")
+                  output = destination / member.name
+                  with incoming, output.open("xb") as outgoing:
+                      shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+                  seen.add(member.name)
+          if seen != expected_files | {"manifest.json"}:
+              raise SystemExit(f"qualification archive member set mismatch: {sorted(seen)}")
+          manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+          required_fields = {"schema_version", "archive", "kind", "branch", "commit", "tree", "target", "files", "omitted_vmlinux_sha256"}
+          if set(manifest) != required_fields or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
+              raise SystemExit("unexpected qualification manifest schema")
+          expected_archive_name = (
+              "expensive-kvm-qualification-x86_64-no-kernel.tar.gz"
+              if expected_target == "x86_64-unknown-linux-gnu"
+              else "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz"
+          )
+          if (manifest["archive"] != expected_archive_name
+                  or manifest["kind"] != "kvm-qualification-suite-no-kernel"
+                  or manifest["target"] != expected_target
+                  or manifest["commit"] != "dab8657660b73e9d647eea1b1bff23207baa7531"
+                  or manifest["tree"] != "c657b14f485c16a4cccc17bd123b63c5f877e9dd"
+                  or not isinstance(manifest["branch"], str) or not manifest["branch"]):
+              raise SystemExit("qualification archive identity/source/target mismatch")
+          if set(manifest["files"]) != expected_files:
+              raise SystemExit("qualification manifest file set mismatch")
+          expected_fixture_hashes = {
+              "initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
+              "disk.ext4": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4",
+          }
+          for name, expected_digest in expected_fixture_hashes.items():
+              if manifest["files"][name].get("sha256") != expected_digest:
+                  raise SystemExit(f"historical fixture identity mismatch: {name}")
+          if manifest["omitted_vmlinux_sha256"] != "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2":
+              raise SystemExit("historical omitted-kernel digest mismatch")
+          for name in sorted(expected_files):
+              metadata = manifest["files"][name]
+              path = destination / name
+              if (set(metadata) != {"sha256", "size_bytes"}
+                      or type(metadata["size_bytes"]) is not int
+                      or not re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"])):
+                  raise SystemExit(f"invalid manifest metadata for {name}")
+              if metadata["size_bytes"] != path.stat().st_size:
+                  raise SystemExit(f"manifest size mismatch for {name}")
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              if metadata["sha256"] != digest:
+                  raise SystemExit(f"manifest SHA-256 mismatch for {name}")
+          for name in ("kvm_integration", "adversarial", "vertical_slice", "expensive"):
+              binary = destination / name
+              header = binary.read_bytes()[:20]
+              if (len(header) != 20 or header[:6] != b"\x7fELF\x02\x01"
+                      or header[16:18] != b"\x03\x00" or header[18:20] != b"\x3e\x00"):
+                  raise SystemExit(f"not an x86-64 PIE ELF binary: {name}")
+              program_headers = subprocess.check_output(["readelf", "-lW", str(binary)], text=True)
+              dynamic = subprocess.check_output(["readelf", "-dW", str(binary)], text=True)
+              has_interpreter = bool(re.search(r"^\s*INTERP\s", program_headers, re.M))
+              has_needed = "(NEEDED)" in dynamic
+              if expected_target == "x86_64-unknown-linux-musl":
+                  if has_interpreter or has_needed:
+                      raise SystemExit(f"musl binary is not static: {name}")
+              elif not has_interpreter or not has_needed:
+                  raise SystemExit(f"GNU binary is not dynamically linked: {name}")
+              binary.chmod(0o755)
+          print(json.dumps({"archive": str(archive), "archive_sha256": actual_archive_sha,
+                            "target": expected_target, "files": sorted(expected_files),
+                            "manifest": manifest}, indent=2))
+          PY
+          }
+          extract_qualification_archive frontier13-evidence/artifacts/qualification-gnu.tar.gz \
+            94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c \
+            x86_64-unknown-linux-gnu frontier13-evidence/artifacts/gnu
+          extract_qualification_archive frontier13-evidence/artifacts/qualification-musl.tar.gz \
+            5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092 \
+            x86_64-unknown-linux-musl frontier13-evidence/artifacts/musl
+          python3 - <<'PY' | tee frontier13-evidence/artifacts/qualification-kernel-binding.txt
+          import json
+          from pathlib import Path
+
+          gnu = json.loads(Path("frontier13-evidence/artifacts/gnu/manifest.json").read_text())
+          musl = json.loads(Path("frontier13-evidence/artifacts/musl/manifest.json").read_text())
+          if gnu["omitted_vmlinux_sha256"] != musl["omitted_vmlinux_sha256"]:
+              raise SystemExit("GNU/musl qualification archives bind different omitted kernel digests")
+          print("omitted_vmlinux_sha256=" + gnu["omitted_vmlinux_sha256"])
+          PY
+
+      - name: Run GNU and musl binary-only expensive doctor preflight
+        id: doctor_preflight
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p frontier12-evidence/fixture
-          bash frontier/build-fixture.sh inputs/agent.ext4 frontier12-evidence/fixture 2>&1 | tee frontier12-evidence/fixture-build.log
+          for target in gnu musl; do
+            binary="frontier13-evidence/artifacts/${target}/expensive"
+            stdout="frontier13-evidence/preflight/${target}-expensive-doctor.stdout.log"
+            stderr="frontier13-evidence/preflight/${target}-expensive-doctor.stderr.log"
+            stdout_capture="${stdout}.capture"
+            stderr_capture="${stderr}.capture"
+            set +e
+            timeout 20s "$binary" doctor > "$stdout_capture" 2> "$stderr_capture"
+            doctor_rc=$?
+            set -e
+            tee "$stdout" < "$stdout_capture"
+            tee "$stderr" < "$stderr_capture" >&2
+            rm -f "$stdout_capture" "$stderr_capture"
+            if [[ "$doctor_rc" -eq 0 ]]; then
+              printf 'target=%s\ncommand=expensive doctor\nexit_code=0\nstatus=PASS\n' "$target" | tee "frontier13-evidence/preflight/${target}-expensive-doctor-status.txt"
+            else
+              printf 'target=%s\ncommand=expensive doctor\nexit_code=%s\nstatus=FAILED\n' "$target" "$doctor_rc" | tee "frontier13-evidence/preflight/${target}-expensive-doctor-status.txt"
+              exit "$doctor_rc"
+            fi
+          done
+
+      - name: Run binary-only GNU and musl core test suites (23 tests each)
+        id: core_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Commands mirror the repository qualification script:\n' | tee frontier13-evidence/preflight/core-suite-commands.txt
+          printf './kvm_integration --ignored --nocapture\n./adversarial --ignored --nocapture\n./vertical_slice --ignored --nocapture\n' \
+            | tee -a frontier13-evidence/preflight/core-suite-commands.txt
+          run_binary_test() {
+            local target="$1"
+            local binary="$2"
+            local expected="$3"
+            local log="frontier13-evidence/preflight/${target}-${binary}.log"
+            "frontier13-evidence/artifacts/${target}/${binary}" --ignored --nocapture 2>&1 | tee "$log"
+            grep -Eq "test result: ok\\. ${expected} passed; 0 failed; 0 ignored" "$log"
+          }
+          for target in gnu musl; do
+            run_binary_test "$target" kvm_integration 12
+            run_binary_test "$target" adversarial 5
+            run_binary_test "$target" vertical_slice 6
+            printf 'target=%s\ncore_suite=23/23\nkvm_integration=12/12\nadversarial=5/5\nvertical_slice=6/6\n' "$target" \
+              | tee "frontier13-evidence/preflight/${target}-core-suite-status.txt"
+          done
+          printf 'pretrial_core_test_gate=PASS\n' | tee -a frontier13-evidence/preflight/status.txt
+
+      - name: Build and verify deterministic immutable session fixture
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p frontier13-evidence/fixture
+          bash frontier/build-fixture.sh inputs/agent.ext4 frontier13-evidence/fixture 2>&1 | tee frontier13-evidence/fixture/fixture-build.log
           chmod 0444 inputs/agent.ext4
-          sha256sum -c frontier12-evidence/fixture/fixture.sha256
-          cat frontier12-evidence/fixture/fixture-packages.json
+          sha256sum -c frontier13-evidence/fixture/fixture.sha256 2>&1 | tee frontier13-evidence/fixture/fixture-checksum-verification.log
+          sha256sum inputs/agent.ext4 frontier13-evidence/fixture/fixture.sha256 \
+            | tee frontier13-evidence/fixture/fixture-checksums.txt
+          cat frontier13-evidence/fixture/fixture-packages.json
 
       - name: Stage 1 — Integration and persistence triplet (3 trials)
         id: stage1
@@ -138,15 +407,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 frontier12-calc-repo/runner.py --inputs inputs --assets assets \
-            --fixture-evidence frontier12-evidence/fixture --out frontier12-evidence/stage1 \
+          python3 frontier13-calc-repo/runner.py --inputs inputs --assets assets \
+            --fixture-evidence frontier13-evidence/fixture --out frontier13-evidence/stage1 \
             --three-arm --qualification-stage stage1 --pairs 1 --competitive \
             --original-expensive-bin inputs/original/coding_agent_eval \
             --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
             --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
             --session-budget-s 720 --upload-reserve-s 60
-          python3 frontier12-calc-repo/three_arm_contract.py frontier12-evidence/stage1/bundle.json \
-            --json-out frontier12-evidence/stage1/validation-report.json
 
       - name: Stage 2 — Primary balanced 18-triplet session (54 trials)
         id: stage2
@@ -154,37 +421,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 frontier12-calc-repo/runner.py --inputs inputs --assets assets \
-            --fixture-evidence frontier12-evidence/fixture --out frontier12-evidence/stage2-primary \
+          python3 frontier13-calc-repo/runner.py --inputs inputs --assets assets \
+            --fixture-evidence frontier13-evidence/fixture --out frontier13-evidence/stage2-primary \
             --three-arm --qualification-stage primary --pairs 18 --competitive \
             --original-expensive-bin inputs/original/coding_agent_eval \
             --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
             --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
             --session-budget-s 2700 --upload-reserve-s 420
-
-      - name: Independently validate Stage 2 and preserve terminal status
-        if: always()
-        env:
-          STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p frontier12-evidence/stage2-primary
-          if [[ -f frontier12-evidence/stage2-primary/bundle.json ]]; then
-            if python3 frontier12-calc-repo/three_arm_contract.py frontier12-evidence/stage2-primary/bundle.json \
-              --json-out frontier12-evidence/stage2-primary/validation-report.json; then
-              printf 'step_outcome=%s\nbundle=present\nvalidation=PASS\n' "$STAGE2_OUTCOME" > frontier12-evidence/stage2-primary/terminal-status.txt
-            else
-              rc=$?
-              printf 'step_outcome=%s\nbundle=present\nvalidation=FAILED\nexit_code=%s\nqualification=NOT_ESTABLISHED\n' \
-                "$STAGE2_OUTCOME" "$rc" > frontier12-evidence/stage2-primary/terminal-status.txt
-              exit "$rc"
-            fi
-          else
-            printf 'step_outcome=%s\nbundle=MISSING\nqualification=NOT_ESTABLISHED\n' "$STAGE2_OUTCOME" \
-              > frontier12-evidence/stage2-primary/terminal-status.txt
-            exit 1
-          fi
 
       - name: Stage 3 — Separate diagnostic triplets (9 trials)
         id: stage3
@@ -193,43 +436,67 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 frontier12-calc-repo/runner.py --inputs inputs --assets assets \
-            --fixture-evidence frontier12-evidence/fixture --out frontier12-evidence/stage3-diagnostics \
+          python3 frontier13-calc-repo/runner.py --inputs inputs --assets assets \
+            --fixture-evidence frontier13-evidence/fixture --out frontier13-evidence/stage3-diagnostics \
             --three-arm --qualification-stage diagnostic --pairs 3 --competitive --diagnostic-mode \
             --diagnostic-memory-stat-interval-ms 25 \
-            --original-expensive-bin inputs/original/coding_agent_eval \
+            --diagnostic-baseline-bin inputs/diagnostic-baseline/coding_agent_eval \
             --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
             --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
             --session-budget-s 720 --upload-reserve-s 60
-          python3 frontier12-calc-repo/three_arm_contract.py frontier12-evidence/stage3-diagnostics/bundle.json \
-            --json-out frontier12-evidence/stage3-diagnostics/validation-report.json
 
-      - name: Record all stage outcomes and missing evidence explicitly
+      - name: Validate bundles and write terminal receipts for every stage
         if: always()
         env:
-          REGRESSION_OUTCOME: ${{ steps.regression.outcome }}
           STAGE1_OUTCOME: ${{ steps.stage1.outcome }}
           STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
           STAGE3_OUTCOME: ${{ steps.stage3.outcome }}
         shell: bash
         run: |
-          set -euo pipefail
-          mkdir -p frontier12-evidence/terminal
+          set -uo pipefail
+          failed=0
+          record_stage() {
+            local stage="$1"
+            local outcome="$2"
+            local outdir="$3"
+            local receipt="$outdir/terminal-status.txt"
+            mkdir -p "$outdir"
+            if [[ -f "$outdir/bundle.json" ]]; then
+              if python3 frontier13-calc-repo/three_arm_contract.py "$outdir/bundle.json" \
+                --json-out "$outdir/validation-report.json" > "$outdir/validation.log" 2>&1; then
+                printf 'stage=%s\nstep_outcome=%s\nbundle=present\nvalidation=PASS\n' "$stage" "$outcome" > "$receipt"
+              else
+                rc=$?
+                printf 'stage=%s\nstep_outcome=%s\nbundle=present\nvalidation=FAILED\nexit_code=%s\nqualification=NOT_ESTABLISHED\n' \
+                  "$stage" "$outcome" "$rc" > "$receipt"
+                failed=1
+              fi
+            else
+              printf 'stage=%s\nstep_outcome=%s\nbundle=MISSING\nqualification=NOT_ESTABLISHED\n' \
+                "$stage" "$outcome" > "$receipt"
+              failed=1
+            fi
+            if [[ "$outcome" != success ]]; then failed=1; fi
+          }
+          record_stage stage1 "${STAGE1_OUTCOME:-not-run}" frontier13-evidence/stage1
+          record_stage primary "${STAGE2_OUTCOME:-not-run}" frontier13-evidence/stage2-primary
+          record_stage diagnostic "${STAGE3_OUTCOME:-not-run}" frontier13-evidence/stage3-diagnostics
           {
-            printf 'regression_gate_outcome=%s\n' "$REGRESSION_OUTCOME"
-            printf 'stage1_step_outcome=%s\n' "$STAGE1_OUTCOME"
-            if [[ -f frontier12-evidence/stage1/bundle.json ]]; then echo 'stage1_bundle=present'; else echo 'stage1_bundle=MISSING qualification=NOT_ESTABLISHED'; fi
-            printf 'stage2_step_outcome=%s\n' "$STAGE2_OUTCOME"
-            if [[ -f frontier12-evidence/stage2-primary/terminal-status.txt ]]; then cat frontier12-evidence/stage2-primary/terminal-status.txt; else echo 'stage2_terminal_status=MISSING qualification=NOT_ESTABLISHED'; fi
-            printf 'stage3_step_outcome=%s\n' "$STAGE3_OUTCOME"
-            if [[ -f frontier12-evidence/stage3-diagnostics/bundle.json ]]; then echo 'stage3_bundle=present'; else echo 'stage3_terminal_status=NOT_REACHED_OR_BUNDLE_MISSING qualification=NOT_ESTABLISHED'; fi
-          } | tee frontier12-evidence/terminal/qualification-status.txt
+            printf 'stage1_step_outcome=%s\n' "${STAGE1_OUTCOME:-not-run}"
+            cat frontier13-evidence/stage1/terminal-status.txt
+            printf 'stage2_step_outcome=%s\n' "${STAGE2_OUTCOME:-not-run}"
+            cat frontier13-evidence/stage2-primary/terminal-status.txt
+            printf 'stage3_step_outcome=%s\n' "${STAGE3_OUTCOME:-not-run}"
+            cat frontier13-evidence/stage3-diagnostics/terminal-status.txt
+            if [[ "$failed" -eq 0 ]]; then echo 'qualification_status=ALL_STAGES_VALID'; else echo 'qualification_status=INCOMPLETE_OR_INVALID'; fi
+          } | tee frontier13-evidence/terminal/qualification-status.txt
+          exit "$failed"
 
-      - name: Upload original Frontier XII evidence bundle
+      - name: Upload Frontier XIII.1 evidence bundle
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: frontier-xii-c9398b3f-three-arm-${{ github.run_id }}
-          path: frontier12-evidence
+          name: frontier-xiii1-c9398b3f-three-arm-${{ github.run_id }}
+          path: frontier13-evidence
           if-no-files-found: error
           retention-days: 30
