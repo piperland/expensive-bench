@@ -11,19 +11,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Initialize evidence directory before checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p frontier13-evidence/preflight frontier13-evidence/terminal
-          printf 'workflow_status=INITIALIZING\ncommit=%s\n' "$GITHUB_SHA" > frontier13-evidence/preflight/status.txt
-
       - name: Checkout repository without persisted credentials
+        id: checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
           fetch-depth: 0
           clean: false
+
+      - name: Initialize evidence directory after checkout
+        id: evidence_init
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p frontier13-evidence/preflight frontier13-evidence/terminal
+          printf 'workflow_status=INITIALIZING\ncommit=%s\n' "$GITHUB_SHA" > frontier13-evidence/preflight/status.txt
 
       - name: Prepare supported KVM access and capture host diagnostics
         id: kvm
@@ -100,6 +102,7 @@ jobs:
           python3 "$HISTORICAL_XII_DIR/frontier12-calc-repo/test_frontier12.py" 2>&1 | tee frontier13-evidence/preflight/historical-xii-tests.log
 
           python3 frontier13-calc-repo/test_frontier13.py 2>&1 | tee frontier13-evidence/preflight/current-xiii-tests.log
+          python3 frontier13-calc-repo/test_orchestration.py 2>&1 | tee frontier13-evidence/preflight/orchestration-tests.log
 
       - name: Configure delegated cgroup v2 subtree
         id: cgroup
@@ -119,6 +122,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p assets frontier13-evidence/artifacts
+          python3 frontier13-calc-repo/orchestration.py fetch-release \
+            --output frontier13-evidence/artifacts/xiii-release.json
           python3 frontier7-c9398b3f/handoff.py qualification inputs
           mkdir -p inputs/original inputs/optimized inputs/diagnostic-baseline
           python3 bench/fetch.py --out assets --version v1.18.0 \
@@ -127,69 +132,33 @@ jobs:
             --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
             | tee frontier13-evidence/artifacts/firecracker-and-kernel.json
 
+          printf '%s  %s\n' e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2 inputs/vmlinux | sha256sum -c -
+          test "$(stat -c %s inputs/vmlinux)" -gt 0
           curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
             https://github.com/piperland/expensive-bench/releases/download/qualification-xii.1-1d9a990e/coding_agent_eval \
             --output inputs/original/coding_agent_eval
           printf '%s  %s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17 inputs/original/coding_agent_eval | sha256sum -c -
           test "$(stat -c %s inputs/original/coding_agent_eval)" = 969232
-
-          python3 - frontier13-evidence/artifacts/xiii-release.json <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          release = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          expected = {
-              "coding_agent_eval-optimized": ("sha256:e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6", 1260648),
-              "coding_agent_eval-profiling-only": ("sha256:72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd", 1003960),
-              "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": ("sha256:94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c", 2937805),
-              "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": ("sha256:5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092", 3205268),
-          }
-          if release.get("tag_name") != "qualification-xiii.1-dab86576" or release.get("draft") is not False or release.get("prerelease") is not True:
-              raise SystemExit("XIII.1 release tag or prerelease metadata mismatch")
-          assets = release.get("assets", [])
-          if len(assets) != len(expected) or {asset.get("name") for asset in assets} != set(expected):
-              raise SystemExit("XIII.1 release asset membership mismatch")
-          for asset in assets:
-              digest, size = expected[asset["name"]]
-              if asset.get("digest") != digest or asset.get("size") != size or not asset.get("browser_download_url"):
-                  raise SystemExit(f"XIII.1 release metadata mismatch for {asset['name']}")
-          print("XIII.1 release metadata and exact four-asset allowlist verified")
-          PY
-          download_asset_by_sha() {
-            local expected_sha="$1"
-            local expected_size="$2"
-            local output_path="$3"
-            local asset_info
-            local asset_url
-            local reported_size
-            asset_info="$(python3 - "$expected_sha" frontier13-evidence/artifacts/xiii-release.json <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          expected = "sha256:" + sys.argv[1]
-          release = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-          matches = [asset for asset in release.get("assets", []) if asset.get("digest") == expected]
-          if (len(matches) != 1 or not matches[0].get("browser_download_url")
-                  or type(matches[0].get("size")) is not int or matches[0]["size"] <= 0):
-              raise SystemExit(f"expected exactly one XIII release asset with digest and size {expected}; found {len(matches)}")
-          print(matches[0]["browser_download_url"] + "\t" + str(matches[0]["size"]))
-          PY
-          )"
-            IFS=$'\t' read -r asset_url reported_size <<< "$asset_info"
-            if [[ "$reported_size" != "$expected_size" ]]; then
-              echo "published asset size mismatch: expected=$expected_size reported=$reported_size" >&2
-              return 1
-            fi
-            curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
-              "$asset_url" --output "$output_path"
-            printf '%s  %s\n' "$expected_sha" "$output_path" | sha256sum -c -
-            test "$(stat -c %s "$output_path")" = "$expected_size"
-          }
-          download_asset_by_sha e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6 1260648 inputs/optimized/coding_agent_eval
-          download_asset_by_sha 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd 1003960 inputs/diagnostic-baseline/coding_agent_eval
+          python3 frontier13-calc-repo/orchestration.py download-asset \
+            --metadata frontier13-evidence/artifacts/xiii-release.json \
+            --sha256 e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6 \
+            --size 1260648 --output inputs/optimized/coding_agent_eval \
+            | tee frontier13-evidence/artifacts/optimized-asset-download.txt
+          python3 frontier13-calc-repo/orchestration.py download-asset \
+            --metadata frontier13-evidence/artifacts/xiii-release.json \
+            --sha256 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd \
+            --size 1003960 --output inputs/diagnostic-baseline/coding_agent_eval \
+            | tee frontier13-evidence/artifacts/diagnostic-asset-download.txt
           chmod 0755 inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval
+          python3 frontier13-calc-repo/orchestration.py verify-linkage \
+            --binary inputs/original/coding_agent_eval --target x86_64-unknown-linux-gnu \
+            | tee frontier13-evidence/artifacts/original-linkage.json
+          python3 frontier13-calc-repo/orchestration.py verify-linkage \
+            --binary inputs/optimized/coding_agent_eval --target x86_64-unknown-linux-gnu \
+            | tee frontier13-evidence/artifacts/optimized-linkage.json
+          python3 frontier13-calc-repo/orchestration.py verify-linkage \
+            --binary inputs/diagnostic-baseline/coding_agent_eval --target x86_64-unknown-linux-gnu \
+            | tee frontier13-evidence/artifacts/diagnostic-baseline-linkage.json
           {
             printf 'primary_A_release=qualification-xii.1-1d9a990e/coding_agent_eval\n'
             printf 'primary_A_sha256=%s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17
@@ -204,16 +173,16 @@ jobs:
           sha256sum inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval \
             | tee frontier13-evidence/artifacts/arm-binary-sha256.txt
 
-          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
-            https://github.com/piperland/expensive-bench/releases/download/qualification-xiii.1-dab86576/expensive-kvm-qualification-x86_64-no-kernel.tar.gz \
-            --output frontier13-evidence/artifacts/qualification-gnu.tar.gz
-          curl --proto '=https' --fail --location --max-time 120 --max-filesize 134217728 \
-            https://github.com/piperland/expensive-bench/releases/download/qualification-xiii.1-dab86576/expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz \
-            --output frontier13-evidence/artifacts/qualification-musl.tar.gz
-          printf '%s  %s\n' 94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c frontier13-evidence/artifacts/qualification-gnu.tar.gz | sha256sum -c -
-          printf '%s  %s\n' 5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092 frontier13-evidence/artifacts/qualification-musl.tar.gz | sha256sum -c -
-          test "$(stat -c %s frontier13-evidence/artifacts/qualification-gnu.tar.gz)" = 2937805
-          test "$(stat -c %s frontier13-evidence/artifacts/qualification-musl.tar.gz)" = 3205268
+          python3 frontier13-calc-repo/orchestration.py download-asset \
+            --metadata frontier13-evidence/artifacts/xiii-release.json \
+            --sha256 94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c \
+            --size 2937805 --output frontier13-evidence/artifacts/qualification-gnu.tar.gz \
+            | tee frontier13-evidence/artifacts/qualification-gnu-download.txt
+          python3 frontier13-calc-repo/orchestration.py download-asset \
+            --metadata frontier13-evidence/artifacts/xiii-release.json \
+            --sha256 5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092 \
+            --size 3205268 --output frontier13-evidence/artifacts/qualification-musl.tar.gz \
+            | tee frontier13-evidence/artifacts/qualification-musl-download.txt
 
           extract_qualification_archive() {
             local archive="$1"
@@ -368,21 +337,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          printf 'Commands mirror the repository qualification script:\n' | tee frontier13-evidence/preflight/core-suite-commands.txt
-          printf './kvm_integration --ignored --nocapture\n./adversarial --ignored --nocapture\n./vertical_slice --ignored --nocapture\n' \
+          printf 'qualification_kernel_sha256=%s\n' e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2 \
+            | tee frontier13-evidence/preflight/core-suite-commands.txt
+          printf 'runner=bench/qualify.py run_suite; args=--ignored --test-threads=1 --nocapture; timeout=200s per binary\n' \
             | tee -a frontier13-evidence/preflight/core-suite-commands.txt
-          run_binary_test() {
-            local target="$1"
-            local binary="$2"
-            local expected="$3"
-            local log="frontier13-evidence/preflight/${target}-${binary}.log"
-            "frontier13-evidence/artifacts/${target}/${binary}" --ignored --nocapture 2>&1 | tee "$log"
-            grep -Eq "test result: ok\\. ${expected} passed; 0 failed; 0 ignored" "$log"
-          }
           for target in gnu musl; do
-            run_binary_test "$target" kvm_integration 12
-            run_binary_test "$target" adversarial 5
-            run_binary_test "$target" vertical_slice 6
+            python3 frontier13-calc-repo/orchestration.py qualify-core \
+              --target "$target" \
+              --package "frontier13-evidence/artifacts/${target}" \
+              --kernel inputs/vmlinux \
+              --output "frontier13-evidence/preflight/core-${target}" \
+              --doctor-status-dir frontier13-evidence/preflight \
+              2>&1 | tee "frontier13-evidence/preflight/${target}-core-suite.log"
             printf 'target=%s\ncore_suite=23/23\nkvm_integration=12/12\nadversarial=5/5\nvertical_slice=6/6\n' "$target" \
               | tee "frontier13-evidence/preflight/${target}-core-suite-status.txt"
           done
@@ -393,12 +359,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p frontier13-evidence/fixture
-          bash frontier/build-fixture.sh inputs/agent.ext4 frontier13-evidence/fixture 2>&1 | tee frontier13-evidence/fixture/fixture-build.log
+          python3 frontier13-calc-repo/orchestration.py build-fixture \
+            --script frontier/build-fixture.sh \
+            --disk inputs/agent.ext4 \
+            --evidence frontier13-evidence/fixture \
+            --log frontier13-evidence/preflight/fixture-build.log
           chmod 0444 inputs/agent.ext4
-          sha256sum -c frontier13-evidence/fixture/fixture.sha256 2>&1 | tee frontier13-evidence/fixture/fixture-checksum-verification.log
-          sha256sum inputs/agent.ext4 frontier13-evidence/fixture/fixture.sha256 \
-            | tee frontier13-evidence/fixture/fixture-checksums.txt
           cat frontier13-evidence/fixture/fixture-packages.json
 
       - name: Stage 1 — Integration and persistence triplet (3 trials)
@@ -445,52 +411,78 @@ jobs:
             --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
             --session-budget-s 720 --upload-reserve-s 60
 
-      - name: Validate bundles and write terminal receipts for every stage
+      - name: Validate bundles and write terminal receipts for every gate and stage
         if: always()
         env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          EVIDENCE_INIT_OUTCOME: ${{ steps.evidence_init.outcome }}
+          KVM_OUTCOME: ${{ steps.kvm.outcome }}
+          REGRESSION_OUTCOME: ${{ steps.regression.outcome }}
+          CGROUP_OUTCOME: ${{ steps.cgroup.outcome }}
+          ARTIFACTS_OUTCOME: ${{ steps.artifacts.outcome }}
+          DOCTOR_PREFLIGHT_OUTCOME: ${{ steps.doctor_preflight.outcome }}
+          CORE_TESTS_OUTCOME: ${{ steps.core_tests.outcome }}
+          FIXTURE_OUTCOME: ${{ steps.fixture.outcome }}
           STAGE1_OUTCOME: ${{ steps.stage1.outcome }}
-          STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
-          STAGE3_OUTCOME: ${{ steps.stage3.outcome }}
+          PRIMARY_OUTCOME: ${{ steps.stage2.outcome }}
+          DIAGNOSTIC_OUTCOME: ${{ steps.stage3.outcome }}
         shell: bash
         run: |
-          set -uo pipefail
-          failed=0
-          record_stage() {
-            local stage="$1"
-            local outcome="$2"
-            local outdir="$3"
-            local receipt="$outdir/terminal-status.txt"
-            mkdir -p "$outdir"
-            if [[ -f "$outdir/bundle.json" ]]; then
-              if python3 frontier13-calc-repo/three_arm_contract.py "$outdir/bundle.json" \
-                --json-out "$outdir/validation-report.json" > "$outdir/validation.log" 2>&1; then
-                printf 'stage=%s\nstep_outcome=%s\nbundle=present\nvalidation=PASS\n' "$stage" "$outcome" > "$receipt"
-              else
-                rc=$?
-                printf 'stage=%s\nstep_outcome=%s\nbundle=present\nvalidation=FAILED\nexit_code=%s\nqualification=NOT_ESTABLISHED\n' \
-                  "$stage" "$outcome" "$rc" > "$receipt"
-                failed=1
-              fi
-            else
-              printf 'stage=%s\nstep_outcome=%s\nbundle=MISSING\nqualification=NOT_ESTABLISHED\n' \
-                "$stage" "$outcome" > "$receipt"
-              failed=1
-            fi
-            if [[ "$outcome" != success ]]; then failed=1; fi
+          set +e
+          mkdir -p frontier13-evidence/terminal
+          mkdir_rc=$?
+          if [[ "$mkdir_rc" -ne 0 ]]; then
+            echo "terminal evidence directory creation failed: $mkdir_rc" >&2
+            exit "$mkdir_rc"
+          fi
+          if [[ -f frontier13-calc-repo/orchestration.py ]]; then
+            python3 frontier13-calc-repo/orchestration.py write-terminal \
+              > frontier13-evidence/terminal/terminal-writer.log 2>&1
+            writer_rc=$?
+            cat frontier13-evidence/terminal/terminal-writer.log
+            exit "$writer_rc"
+          fi
+          # Checkout itself can fail; retain a minimal receipt without repository helpers.
+          python3 - <<'PY' > frontier13-evidence/terminal/terminal-writer.log 2>&1
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("frontier13-evidence/terminal")
+          gates = {
+              "checkout": os.getenv("CHECKOUT_OUTCOME", "") or "not-run",
+              "evidence_init": os.getenv("EVIDENCE_INIT_OUTCOME", "") or "not-run",
+              "kvm": os.getenv("KVM_OUTCOME", "") or "not-run",
+              "regression": os.getenv("REGRESSION_OUTCOME", "") or "not-run",
+              "cgroup": os.getenv("CGROUP_OUTCOME", "") or "not-run",
+              "artifacts": os.getenv("ARTIFACTS_OUTCOME", "") or "not-run",
+              "doctor_preflight": os.getenv("DOCTOR_PREFLIGHT_OUTCOME", "") or "not-run",
+              "core_tests": os.getenv("CORE_TESTS_OUTCOME", "") or "not-run",
+              "fixture": os.getenv("FIXTURE_OUTCOME", "") or "not-run",
           }
-          record_stage stage1 "${STAGE1_OUTCOME:-not-run}" frontier13-evidence/stage1
-          record_stage primary "${STAGE2_OUTCOME:-not-run}" frontier13-evidence/stage2-primary
-          record_stage diagnostic "${STAGE3_OUTCOME:-not-run}" frontier13-evidence/stage3-diagnostics
-          {
-            printf 'stage1_step_outcome=%s\n' "${STAGE1_OUTCOME:-not-run}"
-            cat frontier13-evidence/stage1/terminal-status.txt
-            printf 'stage2_step_outcome=%s\n' "${STAGE2_OUTCOME:-not-run}"
-            cat frontier13-evidence/stage2-primary/terminal-status.txt
-            printf 'stage3_step_outcome=%s\n' "${STAGE3_OUTCOME:-not-run}"
-            cat frontier13-evidence/stage3-diagnostics/terminal-status.txt
-            if [[ "$failed" -eq 0 ]]; then echo 'qualification_status=ALL_STAGES_VALID'; else echo 'qualification_status=INCOMPLETE_OR_INVALID'; fi
-          } | tee frontier13-evidence/terminal/qualification-status.txt
-          exit "$failed"
+          stages = {"stage1": 3, "primary": 54, "diagnostic": 9}
+          outcome_names = {"stage1": "STAGE1_OUTCOME", "primary": "PRIMARY_OUTCOME", "diagnostic": "DIAGNOSTIC_OUTCOME"}
+          result = {"qualification_status": "INCOMPLETE_OR_INVALID", "gates": gates, "stages": {}}
+          lines = ["qualification_status=INCOMPLETE_OR_INVALID"]
+          for name, outcome in gates.items():
+              state = "PASSED" if outcome == "success" else "FAILED" if outcome == "failure" else "SKIPPED" if outcome == "skipped" else "UNATTEMPTED"
+              lines.append(f"gate_{name}={state}")
+          for name, planned in stages.items():
+              outcome = os.getenv(outcome_names[name], "") or "not-run"
+              state = "FAILED" if outcome == "failure" else "UNATTEMPTED" if outcome in ("skipped", "not-run") else "INCOMPLETE"
+              result["stages"][name] = {"workflow_step_outcome": outcome, "status": state,
+                                        "planned_trials": planned, "attempted_trials": 0,
+                                        "unattempted_trials": planned, "qualification": "NOT_ESTABLISHED"}
+              lines.extend((f"stage_{name}={state}", f"stage_{name}_planned_trials={planned}",
+                            f"stage_{name}_attempted_trials=0", f"stage_{name}_unattempted_trials={planned}"))
+              (root / f"stage-{name}.txt").write_text(json.dumps(result["stages"][name], sort_keys=True) + "\n", encoding="utf-8")
+          (root / "qualification-status.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          (root / "qualification-status.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(json.dumps(result, indent=2, sort_keys=True))
+          PY
+          writer_rc=$?
+          cat frontier13-evidence/terminal/terminal-writer.log
+          exit "$writer_rc"
 
       - name: Upload Frontier XIII.1 evidence bundle
         if: always()
