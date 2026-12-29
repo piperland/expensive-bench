@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +22,7 @@ from three_arm_contract import (  # noqa: E402
     build_three_arm_schedule,
     trial_window_available,
     validate_three_arm_bundle,
+    verify_firecracker_identity,
 )
 
 PINNED = {
@@ -26,7 +31,9 @@ PINNED = {
     "expensive_binary_sha256": ARM_IDENTITIES["expensive_optimized"]["binary_sha256"],
     "expensive_instrumentation_commit": ARM_IDENTITIES["expensive_optimized"]["instrumentation_commit"],
     "firecracker_version": "v1.18.0",
+    "firecracker_archive_sha256": ARM_IDENTITIES["firecracker"]["archive_sha256"],
     "firecracker_binary_sha256": ARM_IDENTITIES["firecracker"]["binary_sha256"],
+    "firecracker_reported_version": "Firecracker v1.18.0",
     "kernel_sha256": "01" * 32,
     "initramfs_sha256": "02" * 32,
     "agent_ext4_sha256": "03" * 32,
@@ -98,11 +105,11 @@ def _trial(item: dict, status: str = "COMPLETED") -> dict:
                       "final_errno": None, "placement_elapsed_ms": 1.2},
         "cleanup": {"cleanup_confirmed": True, "cleanup_method": "clean_exit", "process_group_empty": True,
                     "remaining_pids": [], "cgroup_read_error": None, "cleanup_elapsed_ms": 0.4},
-        "lifecycle_accounting": {"outer_preparation_and_clone": {"wall_ms": 6.4, "cpu_ms": 1.0, "io_read_bytes": 0, "io_write_bytes": 0},
+        "lifecycle_accounting": {"outer_preparation_and_clone": {"wall_ms": 6.4, "cpu_ms": 1.0, "io_read_bytes": 0, "io_write_bytes": 0, "memory_peak_bytes": None, "memory_status": "UNAVAILABLE_SHARED_RUNNER_PROCESS"},
             "producer_subprocess_tree": {"wall_ms": 1008.0, "cpu_ms": 412.5, "io_read_bytes": 8388608,
-                "io_write_bytes": 4194304, "memory_peak_is_residency_time": False},
-            "outer_independent_verification": {"wall_ms": 2.0, "cpu_ms": 1.0, "io_read_bytes": 0, "io_write_bytes": 0},
-            "outer_teardown_and_cleanup": {"wall_ms": 0.4, "cpu_ms": 1.0, "io_read_bytes": 0, "io_write_bytes": 0},
+                "io_write_bytes": 4194304, "memory_peak_is_residency_time": False, "memory_residency_byte_seconds": None, "memory_residency_status": "UNAVAILABLE_NOT_SAMPLED"},
+            "outer_independent_verification": {"wall_ms": 2.0, "cpu_ms": 1.0, "io_read_bytes": None, "io_write_bytes": None, "io_status": "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP"},
+            "outer_teardown_and_cleanup": {"wall_ms": 0.4, "cpu_ms": 1.0, "io_read_bytes": None, "io_write_bytes": None, "io_status": "UNAVAILABLE_OUTSIDE_TRIAL_CGROUP"},
             "accounting_completeness": {"all_scopes_complete": False, "producer_cgroup_complete": True, "unmeasured_terms": ["useful_work_cpu_ms"]},
             "composite_cost_usd": None},
     }
@@ -113,7 +120,7 @@ def make_bundle(stage: str = "stage1") -> dict:
     schedule = build_three_arm_schedule(triplets, stage=stage)
     return {
         "schema_version": SCHEMA_VERSION, "qualification_stage": stage, "session_status": "FINISHED",
-        "competitive": True, "diagnostic_mode": stage == "diagnostic",
+        "competitive": stage != "diagnostic", "diagnostic_mode": stage == "diagnostic",
         "diagnostic_memory_stat_interval_ms": 25 if stage == "diagnostic" else None,
         "expensive_retain_work_disk": True,
         "instrumentation_overhead_disclosure": {"instrumented": True, "engine_core_modified": False,
@@ -138,6 +145,10 @@ class FrontierXIIThreeArmTests(unittest.TestCase):
         self.assertIn("inputs/optimized/coding_agent_eval", workflow)
         self.assertIn("--original-expensive-bin inputs/original/coding_agent_eval", workflow)
         self.assertIn("--optimized-expensive-bin inputs/optimized/coding_agent_eval", workflow)
+        self.assertIn("git worktree add --detach", workflow)
+        self.assertIn("e53e66a067eb225aa3b5906fe32bdf02b1e64176", workflow)
+        self.assertIn("5029d1d948282543df0873aa3c4cad831a5e0bf0", workflow)
+        self.assertIn("--firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd", workflow)
         runner = (HERE / "runner.py").read_text(encoding="utf-8")
         for option in ("--three-arm", "--qualification-stage", "--original-expensive-bin", "--optimized-expensive-bin"):
             self.assertIn(option, runner)
@@ -162,15 +173,19 @@ class FrontierXIIThreeArmTests(unittest.TestCase):
             build_three_arm_schedule(15, stage="primary")
 
     def test_valid_triplet_bundle_emits_three_paired_comparisons(self) -> None:
-        bundle = make_bundle()
-        optimized = next(t for t in bundle["trials"] if t["engine"] == "expensive_optimized")
+        bundle = make_bundle("primary")
+        optimized = next(t for t in bundle["trials"] if t["engine"] == "expensive_optimized" and t["triplet_index"] == 1)
         optimized["timing"]["producer_total_wall_ms"] = 1020.0
         optimized["timing"]["end_to_end_trial_wall_ms"] = 1030.0
         report = validate_three_arm_bundle(bundle)
         self.assertTrue(report["valid"], report["errors"])
         pairs = report["summary"]["paired_comparisons"]
         self.assertEqual(set(pairs), {"B_vs_A", "B_vs_C", "A_vs_C"})
-        self.assertAlmostEqual(pairs["B_vs_A"][0]["producer_total_wall_ms"]["ratio"], 1.02)
+        row = next(row for row in pairs["B_vs_A"] if row["triplet_index"] == 1)
+        self.assertAlmostEqual(row["producer_total_wall_ms"]["ratio"], 1.02)
+        stats = report["summary"]["paired_statistics"]["B_vs_A"]["producer_total_wall_ms"]
+        self.assertEqual(stats["n"], 18)
+        self.assertEqual(stats["wins_left_lower"] + stats["wins_right_lower"] + stats["ties"], 18)
 
     def test_strict_arm_binary_binding_rejects_wrong_digest(self) -> None:
         bundle = make_bundle()
@@ -213,7 +228,11 @@ class FrontierXIIThreeArmTests(unittest.TestCase):
         for trial in bundle["trials"]:
             trial["diagnostic_memory_stat_samples"] = [{"anon": 1024, "file": 2048}]
             trial["diagnostic_memory_stat_summary"] = {"sample_count": 1, "peak_anon": 1024, "peak_file": 2048}
-        self.assertTrue(validate_three_arm_bundle(bundle)["valid"])
+        report = validate_three_arm_bundle(bundle)
+        self.assertTrue(report["valid"])
+        self.assertFalse(report["competitive"])
+        self.assertEqual(report["summary"]["statistical_role"], "NONCOMPETITIVE_DIAGNOSTIC_EXCLUDED")
+        self.assertEqual(report["summary"]["paired_comparisons"]["B_vs_A"], [])
         primary = make_bundle("stage1")
         primary["trials"][0]["diagnostic_memory_stat_samples"] = []
         self.assertFalse(validate_three_arm_bundle(primary)["valid"])
@@ -228,6 +247,135 @@ class FrontierXIIThreeArmTests(unittest.TestCase):
         report = validate_three_arm_bundle(bundle)
         self.assertFalse(report["valid"])
         self.assertTrue(any("complete triplets" in error for error in report["errors"]))
+
+    def test_firecracker_archive_and_executable_digests_are_distinct(self) -> None:
+        identity = ARM_IDENTITIES["firecracker"]
+        self.assertNotEqual(identity["archive_sha256"], identity["binary_sha256"])
+        verify_firecracker_identity(identity["archive_sha256"], identity["binary_sha256"], "Firecracker v1.18.0")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            verify_firecracker_identity(identity["binary_sha256"], identity["binary_sha256"], "Firecracker v1.18.0")
+        with self.assertRaisesRegex(ValueError, "executable"):
+            verify_firecracker_identity(identity["archive_sha256"], identity["archive_sha256"], "Firecracker v1.18.0")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            verify_firecracker_identity(identity["binary_sha256"], identity["archive_sha256"], "Firecracker v1.18.0")
+
+    def test_old_red_current_green_for_all_reported_validator_defects(self) -> None:
+        legacy_commit = "dfeaf2ac45b18734ae5a77712c163aadf3b000ac"
+        with tempfile.TemporaryDirectory() as td:
+            legacy_dir = Path(td)
+            for name in ("validator.py", "three_arm_contract.py"):
+                path = f"frontier12-calc-repo/{name}"
+                result = subprocess.run(
+                    ["git", "show", f"{legacy_commit}:{path}"],
+                    cwd=HERE.parent, check=True, capture_output=True, text=True,
+                )
+                (legacy_dir / name).write_text(result.stdout, encoding="utf-8")
+
+            def accepted_by_legacy(bundle: dict) -> bool:
+                legacy_bundle = copy.deepcopy(bundle)
+                legacy_bundle["schema_version"] = "frontierxii-three-arm-v1"
+                legacy_bundle["pinned_identities"]["firecracker_binary_sha256"] = ARM_IDENTITIES["firecracker"]["archive_sha256"]
+                legacy_bundle["pinned_identities"]["arm_identities"]["firecracker"]["binary_sha256"] = ARM_IDENTITIES["firecracker"]["archive_sha256"]
+                for trial in legacy_bundle["trials"]:
+                    if trial.get("engine") == "firecracker" and isinstance(trial.get("executable_binding"), dict):
+                        trial["executable_binding"]["binary_sha256"] = ARM_IDENTITIES["firecracker"]["archive_sha256"]
+                result = subprocess.run(
+                    [sys.executable, "-c",
+                     "import json,sys; from three_arm_contract import validate_three_arm_bundle; "
+                     "print(json.dumps(validate_three_arm_bundle(json.load(sys.stdin))))"],
+                    cwd=legacy_dir, input=json.dumps(legacy_bundle), text=True, capture_output=True,
+                    env={**os.environ, "PYTHONPATH": str(legacy_dir)}, check=True,
+                )
+                return json.loads(result.stdout)["valid"]
+
+            cases = []
+            for key in ("end_to_end_trial_wall_ms", "runner_subprocess_wall_ms"):
+                bundle = make_bundle()
+                bundle["trials"][0]["timing"].pop(key)
+                cases.append((f"missing {key}", bundle))
+            bundle = make_bundle()
+            bundle["trials"][0]["exit_code"] = 7
+            cases.append(("completed with nonzero exit", bundle))
+            bundle = make_bundle()
+            bundle["session_status"] = "IN_PROGRESS"
+            cases.append(("nonterminal session", bundle))
+            bundle = make_bundle()
+            firecracker_trial = next(t for t in bundle["trials"] if t["engine"] == "firecracker")
+            firecracker_trial["executable_binding"]["binary_sha256"] = ARM_IDENTITIES["firecracker"]["archive_sha256"]
+            cases.append(("archive digest used as executable identity", bundle))
+            bundle = make_bundle()
+            bundle["trials"][0]["lifecycle_accounting"]["outer_teardown_and_cleanup"]["wall_ms"] = 40.0
+            cases.append(("overlapping lifecycle wall scopes", bundle))
+            bundle = make_bundle()
+            bundle["trials"][0]["lifecycle_accounting"]["outer_preparation_and_clone"].pop("memory_status")
+            cases.append(("unavailable measurement without a reason", bundle))
+            bundle = make_bundle("primary")
+            ordered = bundle["schedule"]
+            groups = [ordered[i:i + 3] for i in range(0, len(ordered), 3)]
+            interleaved = [item for position in range(3) for group in groups for item in group if item["position_in_pair"] == position + 1]
+            bundle["schedule"] = interleaved
+            by_id = {trial["trial_id"]: trial for trial in bundle["trials"]}
+            bundle["trials"] = [by_id[item["trial_id"]] for item in interleaved]
+            cases.append(("interleaved triplets", bundle))
+
+            for label, bundle in cases:
+                with self.subTest(defect=label):
+                    self.assertTrue(accepted_by_legacy(bundle), f"legacy validator did not reproduce old-red: {label}")
+                    report = validate_three_arm_bundle(bundle)
+                    self.assertFalse(report["valid"], f"current v2 validator accepted: {label}")
+
+    def test_runner_session_entrypoint_executes_controlled_three_arm_commands(self) -> None:
+        from runner import run_session
+
+        executions: list[str] = []
+        def controlled_executor(item: dict, output_dir: Path, bundle: dict) -> dict:
+            arm = item["engine"]
+            result = subprocess.run(
+                [sys.executable, "-c", "import sys; print(sys.argv[1])", arm],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(result.stdout.strip(), arm)
+            executions.append(arm)
+            trial = copy.deepcopy(item)
+            trial.update({
+                "status": "FAILED", "trial_execution_state": "EXECUTED",
+                "failure_reason": "CONTROLLED_RUNNER_INTEGRATION_NOT_HARDWARE_QUALIFICATION",
+                "exit_code": 0, "timing": None, "accounting": None,
+            })
+            return trial
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle, report = run_session(
+                output_dir=root / "out", pairs=1, competitive=True,
+                cgroup_parent=root / "unused-cgroup-parent", pinned_identities=copy.deepcopy(PINNED),
+                agent_ext4=root / "controlled-fixture.ext4", trial_executor=controlled_executor,
+                three_arm_mode=True, qualification_stage="stage1",
+                schedule_override=build_three_arm_schedule(1, stage="stage1"),
+            )
+            self.assertEqual(executions, ["expensive_original", "expensive_optimized", "firecracker"])
+            self.assertEqual(len(bundle["schedule"]), 3)
+            self.assertEqual(len(bundle["trials"]), 3)
+            self.assertEqual(bundle["session_status"], "FINISHED")
+            self.assertFalse(report["valid"], "test-only subprocess evidence must never qualify a hardware triplet")
+            self.assertEqual(report["summary"]["complete_triplets"], 0)
+            self.assertTrue((root / "out" / "schedule.json").is_file())
+            self.assertTrue((root / "out" / "bundle.json").is_file())
+
+            executions.clear()
+            diagnostic, diagnostic_report = run_session(
+                output_dir=root / "diagnostic-out", pairs=3, competitive=True,
+                cgroup_parent=root / "unused-cgroup-parent", pinned_identities=copy.deepcopy(PINNED),
+                agent_ext4=root / "controlled-fixture.ext4", trial_executor=controlled_executor,
+                three_arm_mode=True, qualification_stage="diagnostic", diagnostic_mode=True,
+                diagnostic_memory_stat_interval_ms=25,
+                schedule_override=build_three_arm_schedule(3, stage="diagnostic"),
+            )
+            schedule_receipt = json.loads((root / "diagnostic-out" / "schedule.json").read_text())
+            self.assertEqual(len(diagnostic["schedule"]), 9)
+            self.assertFalse(diagnostic["competitive"])
+            self.assertFalse(schedule_receipt["competitive"])
+            self.assertFalse(diagnostic_report["competitive"])
 
 
 if __name__ == "__main__":

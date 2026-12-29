@@ -15,6 +15,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Prepare supported KVM access and capture host diagnostics
         shell: bash
@@ -68,11 +69,15 @@ jobs:
             exit "$rc"
           fi
 
-      - name: Run inherited 49 regressions and Frontier XII contract tests
+      - name: Run historical Frontier XI and current Frontier XII regression gates
+        id: regression
         shell: bash
         run: |
           set -euo pipefail
-          python3 frontier11-calc-repo/test_frontier11.py
+          HISTORICAL_XI_DIR="$RUNNER_TEMP/frontier-xi-v542"
+          git worktree add --detach "$HISTORICAL_XI_DIR" e53e66a067eb225aa3b5906fe32bdf02b1e64176
+          test "$(git -C "$HISTORICAL_XI_DIR" rev-parse HEAD^{tree})" = 5029d1d948282543df0873aa3c4cad831a5e0bf0
+          python3 "$HISTORICAL_XI_DIR/frontier11-calc-repo/test_frontier11.py"
           python3 frontier12-calc-repo/test_frontier12.py
 
       - name: Configure delegated cgroup v2 subtree
@@ -202,6 +207,7 @@ jobs:
       - name: Record all stage outcomes and missing evidence explicitly
         if: always()
         env:
+          REGRESSION_OUTCOME: ${{ steps.regression.outcome }}
           STAGE1_OUTCOME: ${{ steps.stage1.outcome }}
           STAGE2_OUTCOME: ${{ steps.stage2.outcome }}
           STAGE3_OUTCOME: ${{ steps.stage3.outcome }}
@@ -210,6 +216,7 @@ jobs:
           set -euo pipefail
           mkdir -p frontier12-evidence/terminal
           {
+            printf 'regression_gate_outcome=%s\n' "$REGRESSION_OUTCOME"
             printf 'stage1_step_outcome=%s\n' "$STAGE1_OUTCOME"
             if [[ -f frontier12-evidence/stage1/bundle.json ]]; then echo 'stage1_bundle=present'; else echo 'stage1_bundle=MISSING qualification=NOT_ESTABLISHED'; fi
             printf 'stage2_step_outcome=%s\n' "$STAGE2_OUTCOME"

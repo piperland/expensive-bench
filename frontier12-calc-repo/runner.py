@@ -24,7 +24,10 @@ import hashlib
 import json
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows test hosts do not expose Unix resource accounting.
+    resource = None  # type: ignore[assignment]
 import shutil
 import signal
 import subprocess
@@ -62,6 +65,7 @@ from three_arm_contract import (  # noqa: E402
     build_three_arm_schedule,
     trial_window_available,
     validate_three_arm_bundle,
+    verify_firecracker_identity,
 )
 
 DEFAULT_PAIRS = 15
@@ -87,18 +91,24 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _rusage_self_ms() -> float:
+def _rusage_self_ms() -> float | None:
+    if resource is None:
+        return None
     ru = resource.getrusage(resource.RUSAGE_SELF)
     return (ru.ru_utime + ru.ru_stime) * 1000.0
 
 
-def _rusage_children_ms() -> float:
+def _rusage_children_ms() -> float | None:
+    if resource is None:
+        return None
     ru = resource.getrusage(resource.RUSAGE_CHILDREN)
     return (ru.ru_utime + ru.ru_stime) * 1000.0
 
 
-def _checked_delta_ms(start_ms: float, end_ms: float) -> tuple[float | None, str]:
+def _checked_delta_ms(start_ms: float | None, end_ms: float | None) -> tuple[float | None, str]:
     """Compute non-negative counter delta without silent clamping or zero substitution."""
+    if start_ms is None or end_ms is None:
+        return None, "UNAVAILABLE_PLATFORM_RESOURCE_USAGE"
     delta = end_ms - start_ms
     if delta < 0.0:
         return None, "INVALID_NEGATIVE_DELTA"
@@ -1611,7 +1621,7 @@ def run_session(
             "qualification_stage": qualification_stage,
             "declared_pairs": pairs,
             "declared_trials": len(schedule),
-            "competitive": competitive,
+            "competitive": competitive and not (three_arm_mode and diagnostic_mode),
             "trials": schedule,
         },
     )
@@ -1623,7 +1633,7 @@ def run_session(
         "three_arm_mode": three_arm_mode,
         "session_started_at_utc": utc_now_iso(),
         "session_status": "IN_PROGRESS",
-        "competitive": competitive,
+        "competitive": competitive and not (three_arm_mode and diagnostic_mode),
         "stage1_qualification": stage1_qualification,
         "diagnostic_mode": diagnostic_mode,
         "diagnostic_memory_stat_interval_ms": diagnostic_memory_stat_interval_ms,
@@ -1767,6 +1777,46 @@ def run_session(
         if trial_executor is not None:
             trial_record = trial_executor(item, output_dir, bundle)
         else:
+            if three_arm_mode:
+                if item["engine"] == "firecracker":
+                    executable = firecracker_bin
+                    expected_sha = THREE_ARM_IDENTITIES["firecracker"]["binary_sha256"]
+                else:
+                    executable = (arm_executables or {}).get(item["engine"])
+                    expected_sha = THREE_ARM_IDENTITIES[item["engine"]]["binary_sha256"]
+                if executable is None or not executable.is_file():
+                    trial_record = _make_unattempted_trial(item)
+                    trial_record.update({
+                        "status": "INCOMPLETE_HOLD",
+                        "trial_execution_state": "STARTUP_FAILED",
+                        "failure_reason": f"MISSING_PINNED_EXECUTABLE_FOR_ARM: {item['engine']}",
+                    })
+                    bundle["trials"][idx] = trial_record
+                    bundle["session_status"] = "INCOMPLETE_HOLD"
+                    bundle["startup_error"] = {"stage": "per_trial_executable_binding", "trial_id": tid, "message": trial_record["failure_reason"]}
+                    for remaining in range(idx + 1, len(schedule)):
+                        bundle["trials"][remaining] = _make_unattempted_trial(schedule[remaining])
+                    stopped_early_status = "INCOMPLETE_HOLD"
+                    _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
+                    break
+                actual_sha = sha256_file(executable)
+                if actual_sha != expected_sha:
+                    trial_record = _make_unattempted_trial(item)
+                    trial_record.update({
+                        "status": "INCOMPLETE_HOLD",
+                        "trial_execution_state": "STARTUP_FAILED",
+                        "failure_reason": f"PER_TRIAL_EXECUTABLE_IDENTITY_MISMATCH: actual={actual_sha} expected={expected_sha}",
+                        "executable_binding": {"binary_path": str(executable), "binary_sha256": actual_sha, "expected_binary_sha256": expected_sha},
+                    })
+                    bundle["trials"][idx] = trial_record
+                    bundle["session_status"] = "INCOMPLETE_HOLD"
+                    bundle["startup_error"] = {"stage": "per_trial_executable_binding", "trial_id": tid, "message": trial_record["failure_reason"]}
+                    for remaining in range(idx + 1, len(schedule)):
+                        bundle["trials"][remaining] = _make_unattempted_trial(schedule[remaining])
+                    stopped_early_status = "INCOMPLETE_HOLD"
+                    _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
+                    break
+
             cg_ver = prepare_trial_cgroup(cgroup_parent, tid)
             child_dir = Path(cg_ver["child_path"])
             if strict_mode and not cg_ver["verified"]:
@@ -1813,9 +1863,14 @@ def run_session(
 
                     env = os.environ.copy()
                     is_expensive_arm = item["engine"] != "firecracker"
-                    selected_expensive_bin = (arm_executables or {}).get(item["engine"], expensive_bin)
+                    if three_arm_mode:
+                        selected_expensive_bin = (arm_executables or {}).get(item["engine"])
+                    else:
+                        selected_expensive_bin = expensive_bin
                     if is_expensive_arm:
-                        assert selected_expensive_bin and kernel_path and initramfs_path
+                        if selected_expensive_bin is None:
+                            raise RuntimeError(f"no explicitly pinned executable for arm {item['engine']}")
+                        assert kernel_path and initramfs_path
                         env["EXPENSIVE_TEST_KERNEL"] = str(kernel_path)
                         env["EXPENSIVE_TEST_INITRAMFS"] = str(initramfs_path)
                         env["EXPENSIVE_AGENT_DISK"] = str(trial_disk)
@@ -2030,7 +2085,7 @@ def run_session(
                         arm_identity = (pinned_identities.get("arm_identities") or {}).get(item["engine"], {})
                         trial_record["executable_binding"] = {
                             "binary_path": str(selected_expensive_bin) if selected_expensive_bin else None,
-                            "binary_sha256": arm_identity.get("binary_sha256", pinned_identities.get("expensive_binary_sha256")),
+                            "binary_sha256": actual_sha if three_arm_mode else arm_identity.get("binary_sha256", pinned_identities.get("expensive_binary_sha256")),
                             "frozen_engine_commit": pinned_identities.get("expensive_commit"),
                             "instrumentation_commit": arm_identity.get("instrumentation_commit", pinned_identities.get("expensive_instrumentation_commit")),
                             "retain_work_disk_env_set": bool(expensive_retain_work_disk),
@@ -2038,7 +2093,7 @@ def run_session(
                     else:
                         trial_record["executable_binding"] = {
                             "binary_path": str(firecracker_bin) if firecracker_bin else None,
-                            "binary_sha256": (pinned_identities.get("arm_identities") or {}).get("firecracker", {}).get("binary_sha256"),
+                            "binary_sha256": actual_sha if three_arm_mode else sha256_file(firecracker_bin) if firecracker_bin else None,
                             "firecracker_version": pinned_identities.get("firecracker_version"),
                             "retain_work_disk_flag_set": True,
                         }
@@ -2205,8 +2260,22 @@ def main(argv: list[str] | None = None) -> int:
     firecracker_bin = assets / "firecracker"
     if not firecracker_bin.is_file():
         raise ValueError("missing pinned Firecracker binary")
-    if args.three_arm and sha256_file(firecracker_bin) != THREE_ARM_IDENTITIES["firecracker"]["binary_sha256"]:
-        raise ValueError("Firecracker binary SHA-256 does not match the pinned three-arm identity")
+    firecracker_binary_sha = sha256_file(firecracker_bin)
+    firecracker_archive_sha = None
+    firecracker_reported_version = None
+    if args.three_arm:
+        provenance_path = assets / "inputs.json"
+        archive_path = assets / "firecracker.tgz"
+        if not provenance_path.is_file() or not archive_path.is_file():
+            raise ValueError("missing Firecracker archive bytes or provenance assets/inputs.json")
+        firecracker_provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        firecracker_archive_sha = sha256_file(archive_path)
+        firecracker_reported_version = firecracker_provenance.get("firecracker_version")
+        verify_firecracker_identity(firecracker_archive_sha, firecracker_binary_sha, str(firecracker_reported_version or ""))
+        if firecracker_provenance.get("firecracker_archive_sha256") != firecracker_archive_sha:
+            raise ValueError("Firecracker provenance archive digest differs from archive bytes")
+        if firecracker_provenance.get("firecracker_sha256") != firecracker_binary_sha:
+            raise ValueError("Firecracker provenance executable digest differs from extracted bytes")
 
     def _unpack_frozen_expensive() -> Path:
         perf_dir = inp / "matched-perf"
@@ -2278,7 +2347,9 @@ def main(argv: list[str] | None = None) -> int:
         "expensive_tree": CFG["source_tree"],
         "expensive_binary_sha256": expensive_bin_sha,
         "firecracker_version": "v1.18.0",
-        "firecracker_binary_sha256": sha256_file(firecracker_bin),
+        "firecracker_archive_sha256": firecracker_archive_sha,
+        "firecracker_binary_sha256": firecracker_binary_sha,
+        "firecracker_reported_version": firecracker_reported_version,
         "kernel_sha256": sha256_file(kernel),
         "initramfs_sha256": sha256_file(initramfs),
         "agent_ext4_sha256": expected_disk_sha,

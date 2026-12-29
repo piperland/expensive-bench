@@ -24,7 +24,7 @@ from validator import (
     _validate_pinned_identities,
 )
 
-SCHEMA_VERSION = "frontierxii-three-arm-v1"
+SCHEMA_VERSION = "frontierxii-three-arm-v2"
 FROZEN_ENGINE_COMMIT = "c9398b3f6c0bece567a572d0d675504128f711a4"
 FROZEN_ENGINE_TREE = "cabfe397bc164380ac3c50b511b01b0c13103745"
 ARMS = ("expensive_original", "expensive_optimized", "firecracker")
@@ -43,11 +43,22 @@ ARM_IDENTITIES = {
         "instrumentation_commit": "1d9a990e6290f3fa3bf346d078b80a054acdb540",
     },
     "firecracker": {
-        "binary_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+        "archive_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+        "binary_sha256": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
         "version": "v1.18.0",
     },
 }
 EXPECTED_TRIPLETS = {"stage1": 1, "primary": 18, "diagnostic": 3}
+
+
+def verify_firecracker_identity(archive_sha256: str, executable_sha256: str, version_output: str) -> None:
+    expected = ARM_IDENTITIES["firecracker"]
+    if archive_sha256 != expected["archive_sha256"]:
+        raise ValueError("Firecracker release archive SHA-256 mismatch")
+    if executable_sha256 != expected["binary_sha256"]:
+        raise ValueError("extracted Firecracker executable SHA-256 mismatch")
+    if expected["version"].lstrip("v") not in version_output:
+        raise ValueError("Firecracker executable version mismatch")
 
 
 def build_three_arm_schedule(triplets: int, *, stage: str, seed: int = 1201) -> list[dict[str, Any]]:
@@ -100,6 +111,16 @@ def _errors_for_schedule(schedule: Any, triplets: int, stage: str) -> list[str]:
         seen_ids.add(trial_id)
         arm = item.get("engine")
         triplet = item.get("triplet_index", item.get("pair_index"))
+        expected_triplet = index // len(ARMS) + 1
+        expected_position = index % len(ARMS) + 1
+        if triplet != expected_triplet:
+            errors.append(
+                f"schedule[{index}] breaks contiguous triplet order: expected triplet {expected_triplet}, got {triplet!r}"
+            )
+        if item.get("position_in_pair") != expected_position:
+            errors.append(
+                f"schedule[{index}] breaks ordered triplet position: expected {expected_position}, got {item.get('position_in_pair')!r}"
+            )
         if arm not in ARMS:
             errors.append(f"schedule[{index}] has unknown arm {arm!r}")
             continue
@@ -143,6 +164,60 @@ def _ratio(numerator: float | None, denominator: float | None) -> float | None:
     return numerator / denominator
 
 
+def _validate_measurement_status(trial: dict[str, Any], tid: str, errors: list[str]) -> None:
+    lifecycle = trial.get("lifecycle_accounting")
+    phase = trial.get("phase_accounting")
+    if not isinstance(lifecycle, dict) or not isinstance(phase, dict):
+        errors.append(f"{tid}: missing accounting status objects")
+        return
+    required_statuses = {
+        "phase_accounting": phase.get("status"),
+        "outer_preparation_and_clone.memory": (lifecycle.get("outer_preparation_and_clone") or {}).get("memory_status"),
+        "producer_subprocess_tree.memory_residency": (lifecycle.get("producer_subprocess_tree") or {}).get("memory_residency_status"),
+        "outer_independent_verification.io": (lifecycle.get("outer_independent_verification") or {}).get("io_status"),
+        "outer_teardown_and_cleanup.io": (lifecycle.get("outer_teardown_and_cleanup") or {}).get("io_status"),
+    }
+    for field, status in required_statuses.items():
+        if not isinstance(status, str) or not status.startswith(("UNMEASURED_", "UNAVAILABLE_")):
+            errors.append(f"{tid}: {field} must state why measurement is unavailable, got {status!r}")
+
+    timing = trial.get("timing") or {}
+    scope_names = (
+        "outer_preparation_and_clone",
+        "producer_subprocess_tree",
+        "outer_independent_verification",
+        "outer_teardown_and_cleanup",
+    )
+    scope_walls: list[float] = []
+    for scope_name in scope_names:
+        scope = lifecycle.get(scope_name)
+        wall = scope.get("wall_ms") if isinstance(scope, dict) else None
+        if not _is_finite_nonneg(wall):
+            errors.append(f"{tid}: lifecycle_accounting.{scope_name}.wall_ms must be measured and non-negative")
+        else:
+            scope_walls.append(float(wall))
+    prep = lifecycle.get("outer_preparation_and_clone") or {}
+    producer = lifecycle.get("producer_subprocess_tree") or {}
+    if (_is_finite_nonneg(prep.get("wall_ms")) and _is_finite_nonneg(timing.get("disk_clone_ms")) and
+            abs(float(prep["wall_ms"]) - float(timing["disk_clone_ms"])) > 0.1):
+        errors.append(f"{tid}: clone timing differs across lifecycle scopes")
+    if (_is_finite_nonneg(producer.get("wall_ms")) and _is_finite_nonneg(timing.get("runner_subprocess_wall_ms")) and
+            abs(float(producer["wall_ms"]) - float(timing["runner_subprocess_wall_ms"])) > 0.1):
+        errors.append(f"{tid}: subprocess wall timing differs across lifecycle scopes")
+    if len(scope_walls) == len(scope_names) and _is_finite_nonneg(timing.get("end_to_end_trial_wall_ms")):
+        if sum(scope_walls) > float(timing["end_to_end_trial_wall_ms"]) + 5.0:
+            errors.append(f"{tid}: sequential lifecycle wall scopes overlap or exceed end-to-end trial wall")
+    completeness = lifecycle.get("accounting_completeness")
+    if not isinstance(completeness, dict):
+        errors.append(f"{tid}: lifecycle accounting completeness declaration is missing")
+    else:
+        if completeness.get("all_scopes_complete") is not False:
+            errors.append(f"{tid}: all_scopes_complete must remain false while lifecycle terms are unavailable")
+        unmeasured = completeness.get("unmeasured_terms")
+        if not isinstance(unmeasured, list) or not unmeasured or not all(isinstance(term, str) and term for term in unmeasured):
+            errors.append(f"{tid}: unmeasured lifecycle terms must be explicitly listed")
+
+
 def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     if not isinstance(bundle, dict):
@@ -151,6 +226,11 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         errors.append(f"schema_version must be {SCHEMA_VERSION!r}")
 
     stage = bundle.get("qualification_stage")
+    expected_competitive = stage != "diagnostic"
+    if bundle.get("competitive") is not expected_competitive:
+        errors.append(f"competitive must be {expected_competitive} for {stage!r}")
+    if bundle.get("session_status") != "FINISHED":
+        errors.append(f"session_status must be terminal FINISHED, got {bundle.get('session_status')!r}")
     expected_triplets = EXPECTED_TRIPLETS.get(stage)
     if expected_triplets is None:
         errors.append(f"unsupported qualification_stage {stage!r}")
@@ -171,10 +251,15 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         _validate_pinned_identities(bundle, errors, competitive=True)
         if pinned.get("expensive_commit") != FROZEN_ENGINE_COMMIT or pinned.get("expensive_tree") != FROZEN_ENGINE_TREE:
             errors.append("both Expensive arms must bind to the frozen c9398b3f commit and tree")
+        if pinned.get("firecracker_archive_sha256") != ARM_IDENTITIES["firecracker"]["archive_sha256"]:
+            errors.append("pinned Firecracker archive SHA-256 mismatch")
         if pinned.get("firecracker_binary_sha256") != ARM_IDENTITIES["firecracker"]["binary_sha256"]:
-            errors.append("pinned Firecracker binary SHA-256 mismatch")
+            errors.append("pinned Firecracker executable SHA-256 mismatch")
         if pinned.get("firecracker_version") != ARM_IDENTITIES["firecracker"]["version"]:
             errors.append("pinned Firecracker version mismatch")
+        reported_version = pinned.get("firecracker_reported_version")
+        if not isinstance(reported_version, str) or ARM_IDENTITIES["firecracker"]["version"].lstrip("v") not in reported_version:
+            errors.append("pinned Firecracker reported version does not identify v1.18.0")
         arm_ids = pinned.get("arm_identities")
         if not isinstance(arm_ids, dict) or set(arm_ids) != set(ARMS):
             errors.append("pinned_identities.arm_identities must contain exactly the three approved arms")
@@ -194,6 +279,11 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         trials = []
     if len(trials) != expected_triplets * 3:
         errors.append("trial list must preserve every scheduled, attempted, failed, and unattempted entry")
+    if isinstance(schedule, list) and isinstance(trials, list):
+        expected_ids = [item.get("trial_id") for item in schedule if isinstance(item, dict)]
+        observed_ids = [item.get("trial_id") for item in trials if isinstance(item, dict)]
+        if observed_ids != expected_ids:
+            errors.append("trial list must preserve exact contiguous pre-recorded schedule order")
 
     schedule_by_id = {item.get("trial_id"): item for item in schedule if isinstance(item, dict)} if isinstance(schedule, list) else {}
     trial_by_id: dict[str, dict[str, Any]] = {}
@@ -231,6 +321,10 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"{tid}: resource contract mismatch")
         _validate_signal_classification(trial, tid, errors)
         if status == "COMPLETED":
+            if trial.get("trial_execution_state") != "EXECUTED":
+                errors.append(f"{tid}: COMPLETED trial requires trial_execution_state == 'EXECUTED'")
+            if trial.get("exit_code") != 0:
+                errors.append(f"{tid}: COMPLETED trial requires exit_code == 0, got {trial.get('exit_code')!r}")
             if stage == "diagnostic":
                 samples = trial.get("diagnostic_memory_stat_samples")
                 summary = trial.get("diagnostic_memory_stat_summary")
@@ -243,6 +337,17 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             _validate_cgroup_and_accounting(trial, tid, errors, competitive=True)
             _validate_placement_and_cleanup(trial, tid, errors, competitive=True)
             _validate_timing(trial, tid, errors)
+            timing = trial.get("timing")
+            if not isinstance(timing, dict):
+                timing = {}
+            for field in ("end_to_end_trial_wall_ms", "runner_subprocess_wall_ms"):
+                if not _is_finite_nonneg(timing.get(field)):
+                    errors.append(f"{tid}: timing.{field} is required and must be finite and non-negative")
+            if (_is_finite_nonneg(timing.get("end_to_end_trial_wall_ms")) and
+                    _is_finite_nonneg(timing.get("runner_subprocess_wall_ms")) and
+                    float(timing["end_to_end_trial_wall_ms"]) + 0.1 < float(timing["runner_subprocess_wall_ms"])):
+                errors.append(f"{tid}: end_to_end_trial_wall_ms is smaller than runner_subprocess_wall_ms")
+            _validate_measurement_status(trial, tid, errors)
             _validate_verification(trial, tid, errors, competitive=True,
                                    expected_input_disk_sha256=(pinned or {}).get("agent_ext4_sha256"))
             binding = trial.get("executable_binding")
@@ -278,22 +383,27 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         elif all(t.get("status") == "COMPLETED" for t in group):
             complete_triplets.append(index)
 
-    metric_names = ("useful_work_wall_ms", "producer_total_wall_ms", "trial_host_cpu_ms",
-                    "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes")
+    metric_names = (
+        "end_to_end_trial_wall_ms", "runner_subprocess_wall_ms", "producer_total_wall_ms",
+        "useful_work_wall_ms", "trial_host_cpu_ms", "cgroup_memory_peak_bytes",
+        "trial_io_read_bytes", "trial_io_write_bytes",
+    )
+    statistical_triplets = complete_triplets if stage == "primary" else []
     comparisons: dict[str, list[dict[str, Any]]] = {"B_vs_A": [], "B_vs_C": [], "A_vs_C": []}
     arm_medians: dict[str, dict[str, float | None]] = {arm: {} for arm in ARMS}
+    arm_distributions: dict[str, dict[str, list[float]]] = {arm: {} for arm in ARMS}
     for arm in ARMS:
         for metric in metric_names:
             values = []
-            for triplet in complete_triplets:
+            for triplet in statistical_triplets:
                 trial = next(t for t in trials_by_triplet[triplet] if t.get("engine") == arm)
-                value = (trial.get("timing") or {}).get(metric)
-                if metric in ("trial_host_cpu_ms", "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes"):
-                    value = (trial.get("accounting") or {}).get(metric)
+                part = "accounting" if metric in ("trial_host_cpu_ms", "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes") else "timing"
+                value = (trial.get(part) or {}).get(metric)
                 if _is_finite_nonneg(value):
                     values.append(float(value))
             arm_medians[arm][metric] = statistics.median(values) if values else None
-    for triplet in complete_triplets:
+            arm_distributions[arm][metric] = values
+    for triplet in statistical_triplets:
         group = {t["engine"]: t for t in trials_by_triplet[triplet]}
         for name, left, right in (("B_vs_A", "expensive_optimized", "expensive_original"),
                                   ("B_vs_C", "expensive_optimized", "firecracker"),
@@ -310,13 +420,32 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                                   "ratio": _ratio(left_value, right_value)}
             comparisons[name].append(record)
 
+    paired_statistics: dict[str, dict[str, dict[str, Any]]] = {}
+    for comparison_name, rows in comparisons.items():
+        paired_statistics[comparison_name] = {}
+        for metric in metric_names:
+            differences = [row[metric]["difference"] for row in rows if row[metric]["difference"] is not None]
+            paired_statistics[comparison_name][metric] = {
+                "n": len(differences),
+                "median_difference": statistics.median(differences) if differences else None,
+                "differences": differences,
+                "wins_left_lower": sum(value < 0 for value in differences),
+                "wins_right_lower": sum(value > 0 for value in differences),
+                "ties": sum(value == 0 for value in differences),
+            }
+
     if len(complete_triplets) != expected_triplets:
         errors.append(f"only {len(complete_triplets)}/{expected_triplets} complete triplets")
     valid = not errors
+    verdict = (
+        "DIAGNOSTIC_VALID_NONCOMPETITIVE" if stage == "diagnostic" else
+        "STAGE1_INTEGRATION_VALID" if stage == "stage1" else
+        "THREE_ARM_VALID"
+    ) if valid else ("INCOMPLETE_HOLD" if any(t.get("status") == "INCOMPLETE_HOLD" for t in trials if isinstance(t, dict)) else "REJECTED")
     return {
         "valid": valid,
-        "competitive": True,
-        "verdict": "THREE_ARM_VALID" if valid else ("INCOMPLETE_HOLD" if any(t.get("status") == "INCOMPLETE_HOLD" for t in trials if isinstance(t, dict)) else "REJECTED"),
+        "competitive": expected_competitive,
+        "verdict": verdict,
         "errors": errors,
         "summary": {
             "schema_version": SCHEMA_VERSION,
@@ -327,8 +456,11 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             "complete_triplets": len(complete_triplets),
             "status_counts": status_counts,
             "arm_status_counts": arm_status_counts,
-            "arm_medians_completed_triplets": arm_medians,
-            "paired_comparisons": comparisons,
+            "statistical_role": "PRIMARY_COMPETITIVE" if stage == "primary" else "NONCOMPETITIVE_DIAGNOSTIC_EXCLUDED" if stage == "diagnostic" else "INTEGRATION_ONLY",
+            "arm_medians_completed_triplets": arm_medians if stage == "primary" else None,
+            "arm_distributions_completed_triplets": arm_distributions if stage == "primary" else None,
+            "paired_comparisons": comparisons if stage == "primary" else {name: [] for name in comparisons},
+            "paired_statistics": paired_statistics if stage == "primary" else {},
             "economic_superiority_claim": "NOT_COMPUTED",
         },
     }
