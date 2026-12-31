@@ -18,6 +18,7 @@
 typedef struct {
     int32_t pid;
     uint64_t ino;
+    uint8_t seen_this_step;
 } UnrelatedEntry;
 
 typedef struct {
@@ -41,6 +42,7 @@ typedef struct {
     int32_t dir_entries_scanned;
     int32_t stat_files_read;
     int32_t cache_hits;
+    int32_t cache_evictions;
     int32_t cgroup_files_read;
     int32_t error_code;
     int32_t error_pid;
@@ -70,14 +72,59 @@ static int cmp_i32(const void *a, const void *b) {
     return (pa > pb) - (pa < pb);
 }
 
-static int cache_lookup(const ObserverCache *c, int32_t pid, uint64_t ino) {
+/*
+ * Read an entire small procfs file into buf (up to cap - 1 bytes), retrying EINTR.
+ * Returns:
+ *   >= 0 : total bytes read (NUL-terminated)
+ *   -1   : vanished (ENOENT / ESRCH)
+ *   -2   : I/O or permission error
+ *   -3   : truncated (file exceeded cap - 1 bytes)
+ */
+static ssize_t read_all_small(int fd, char *buf, size_t cap) {
+    size_t total = 0;
+    while (total < cap - 1) {
+        ssize_t n = read(fd, buf + total, (cap - 1) - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOENT || errno == ESRCH) return -1;
+            return -2;
+        }
+        if (n == 0) {
+            buf[total] = '\0';
+            return (ssize_t)total;
+        }
+        total += (size_t)n;
+    }
+    /* Probe 1 more byte to detect truncation */
+    char extra = 0;
+    for (;;) {
+        ssize_t n = read(fd, &extra, 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOENT || errno == ESRCH) return -1;
+            return -2;
+        }
+        if (n == 0) {
+            buf[total] = '\0';
+            return (ssize_t)total;
+        }
+        return -3;
+    }
+}
+
+static int cache_lookup_and_mark(ObserverCache *c, int32_t pid, uint64_t ino) {
     if (!c || c->len == 0) return 0;
     size_t lo = 0, hi = c->len;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         int32_t mp = c->items[mid].pid;
         if (mp == pid) {
-            return c->items[mid].ino == ino ? 1 : 0;
+            if (c->items[mid].ino == ino) {
+                c->items[mid].seen_this_step = 1;
+                return 1;
+            }
+            /* PID inode changed: leave seen_this_step=0 so stale entry is evicted/replaced */
+            return 0;
         }
         if (mp < pid) lo = mid + 1;
         else hi = mid;
@@ -90,6 +137,7 @@ static int cache_add_or_update(ObserverCache *c, int32_t pid, uint64_t ino) {
     for (size_t i = 0; i < c->len; ++i) {
         if (c->items[i].pid == pid) {
             c->items[i].ino = ino;
+            c->items[i].seen_this_step = 1;
             return 0;
         }
     }
@@ -102,8 +150,27 @@ static int cache_add_or_update(ObserverCache *c, int32_t pid, uint64_t ino) {
     }
     c->items[c->len].pid = pid;
     c->items[c->len].ino = ino;
+    c->items[c->len].seen_this_step = 1;
     c->len++;
     return 0;
+}
+
+static int32_t cache_sweep_unseen(ObserverCache *c) {
+    if (!c || c->len == 0) return 0;
+    size_t write_idx = 0;
+    int32_t evicted = 0;
+    for (size_t i = 0; i < c->len; ++i) {
+        if (c->items[i].seen_this_step) {
+            if (write_idx != i) {
+                c->items[write_idx] = c->items[i];
+            }
+            write_idx++;
+        } else {
+            evicted++;
+        }
+    }
+    c->len = write_idx;
+    return evicted;
 }
 
 static int parse_decimal_name(const char *s, int32_t *out) {
@@ -144,14 +211,6 @@ static int parse_i32_token(const char **cursor, const char *end, int32_t *out) {
     return 0;
 }
 
-/*
- * Matches Python reference _proc_processes():
- *   closing = stat.rfind(")")
- *   fields = stat[closing + 2 :].split() if closing >= 0 else []
- *   len(fields) >= 3 and len(fields[0]) == 1
- *   ppid = int(fields[1]), pgid = int(fields[2]), state = fields[0]
- * Also extracts optional session id (fields[3]) for kernel session-invariant caching.
- */
 static int parse_stat_buf(
     const char *buf,
     ssize_t len,
@@ -177,7 +236,7 @@ static int parse_stat_buf(
     if (st == '\n' || st == '\r') return -1;
     if (p < end && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') return -1;
 
-    int32_t ppid = 0, pgid = 0, sid = 0;
+    int32_t ppid = 0, pgid = 0, sid = -1;
     if (parse_i32_token(&p, end, &ppid) != 0) return -1;
     if (parse_i32_token(&p, end, &pgid) != 0) return -1;
     if (parse_i32_token(&p, end, &sid) != 0) {
@@ -208,6 +267,7 @@ static int covers_cgroup(const char *actual, const char *expected) {
  *   2: vanished (ENOENT / ESRCH)
  *  -23: no unified cgroup ("0::") membership
  *  -24: I/O or permission error reading /proc/<pid>/cgroup
+ *  -25: /proc/<pid>/cgroup exceeded buffer (truncated)
  */
 static int check_pid_cgroup(int proc_fd, int32_t pid, const char *expected_cg) {
     char rel[64];
@@ -217,15 +277,13 @@ static int check_pid_cgroup(int proc_fd, int32_t pid, const char *expected_cg) {
         if (errno == ENOENT || errno == ESRCH) return 2;
         return -24;
     }
-    char buf[4096];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    int saved = errno;
+    char buf[16384];
+    ssize_t n = read_all_small(fd, buf, sizeof(buf));
     close(fd);
-    if (n < 0) {
-        if (saved == ENOENT || saved == ESRCH) return 2;
-        return -24;
-    }
-    buf[n] = '\0';
+    if (n == -1) return 2;
+    if (n == -2) return -24;
+    if (n == -3) return -25;
+
     char *line = buf;
     while (line && *line) {
         char *nl = strchr(line, '\n');
@@ -242,7 +300,7 @@ static int check_pid_cgroup(int proc_fd, int32_t pid, const char *expected_cg) {
     return -23;
 }
 
-static int in_sorted_or_small_list(const int32_t *arr, int32_t len, int32_t val) {
+static int in_list(const int32_t *arr, int32_t len, int32_t val) {
     for (int32_t i = 0; i < len; ++i) {
         if (arr[i] == val) return 1;
     }
@@ -255,18 +313,22 @@ static int in_sorted_or_small_list(const int32_t *arr, int32_t len, int32_t val)
  * use_session_cache:
  *   0 = always full scan
  *   1 = enable session-invariant cache ONLY if proc_root is Linux procfs (PROC_SUPER_MAGIC)
- *   2 = force session-invariant cache (for deterministic parity tests on synthetic /proc fixtures)
+ *       AND root_pid is confirmed to be its own session leader (root_sid == root_pid)
+ *   2 = force session-invariant cache (for deterministic parity tests on synthetic /proc fixtures,
+ *       still requiring root_sid == root_pid)
  *
- * Return codes:
+ * Return codes (all negative values MUST be treated as fail-closed incomplete measurements):
  *   0   : success
  *  -10  : failed to open proc_root
  *  -11  : fdopendir failed
  *  -12  : OOM
+ *  -13  : readdir() directory enumeration error
  *  -20  : openat(<pid>/stat) non-ENOENT/ESRCH error
  *  -21  : read(<pid>/stat) non-ENOENT/ESRCH error
  *  -22  : malformed /proc/<pid>/stat
  *  -23  : PID has no unified cgroup membership ("0::")
  *  -24  : error reading /proc/<pid>/cgroup
+ *  -25  : /proc/<pid>/stat or /proc/<pid>/cgroup truncated
  *  -30  : out_live_pids buffer too small
  *  -31  : out_escaped_pids buffer too small
  */
@@ -300,18 +362,37 @@ int observer_check_containment(
         return -10;
     }
 
-    int cache_enabled = 0;
+    int cache_requested = 0;
     if (cache != NULL && use_session_cache != 0) {
         if (use_session_cache == 2) {
-            cache_enabled = 1;
+            cache_requested = 1;
         } else {
             struct statfs sfs;
             if (fstatfs(proc_fd, &sfs) == 0 && (unsigned long)sfs.f_type == (unsigned long)PROC_SUPER_MAGIC) {
-                cache_enabled = 1;
+                cache_requested = 1;
             }
         }
     }
-    if (stats_out) stats_out->session_cache_active = cache_enabled;
+
+    /*
+     * Only use existing cache entries when root_pid is confirmed to be its own
+     * session leader (cache->root_sid == root_pid && root_pid == pgid).
+     * Otherwise retain full-scan behavior so sibling processes in a shared session
+     * can never be skipped.
+     */
+    int cache_lookup_active = (
+        cache_requested &&
+        cache != NULL &&
+        cache->root_sid > 0 &&
+        cache->root_sid == root_pid &&
+        pgid == root_pid
+    );
+
+    if (cache != NULL) {
+        for (size_t i = 0; i < cache->len; ++i) {
+            cache->items[i].seen_this_step = 0;
+        }
+    }
 
     DIR *dir = fdopendir(proc_fd);
     if (!dir) {
@@ -329,22 +410,29 @@ int observer_check_containment(
         return -12;
     }
 
-    struct dirent *de;
     char rel[64];
-    char sbuf[1024];
+    char sbuf[4096];
     int rc = 0;
     int32_t err_pid = 0;
 
-    while ((de = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (de == NULL) {
+            if (errno != 0) {
+                rc = -13;
+            }
+            break;
+        }
         int32_t pid = 0;
         if (!parse_decimal_name(de->d_name, &pid)) continue;
         if (stats_out) stats_out->dir_entries_scanned++;
 
         uint64_t ino = (uint64_t)de->d_ino;
-        int is_observed = in_sorted_or_small_list(observed_in, observed_in_len, pid);
+        int is_observed = in_list(observed_in, observed_in_len, pid);
 
-        if (cache_enabled && cache->root_sid > 0 && pid != root_pid && !is_observed) {
-            if (cache_lookup(cache, pid, ino)) {
+        if (cache_lookup_active && pid != root_pid && !is_observed) {
+            if (cache_lookup_and_mark(cache, pid, ino)) {
                 if (stats_out) stats_out->cache_hits++;
                 continue;
             }
@@ -358,19 +446,22 @@ int observer_check_containment(
             rc = -20;
             break;
         }
-        ssize_t n = read(fd, sbuf, sizeof(sbuf) - 1);
-        int saved = errno;
+        ssize_t n = read_all_small(fd, sbuf, sizeof(sbuf));
         close(fd);
-        if (n < 0) {
-            if (saved == ENOENT || saved == ESRCH) continue;
+        if (n == -1) continue; /* vanished */
+        if (n == -2) {
             err_pid = pid;
             rc = -21;
             break;
         }
+        if (n == -3) {
+            err_pid = pid;
+            rc = -25;
+            break;
+        }
         if (stats_out) stats_out->stat_files_read++;
-        sbuf[n] = '\0';
 
-        int32_t ppid = 0, pgrp = 0, sid = 0;
+        int32_t ppid = 0, pgrp = 0, sid = -1;
         char state = 0;
         if (parse_stat_buf(sbuf, n, &ppid, &pgrp, &sid, &state) != 0) {
             err_pid = pid;
@@ -378,8 +469,15 @@ int observer_check_containment(
             break;
         }
 
-        if (pid == root_pid && sid > 0 && cache != NULL && cache->root_sid == 0) {
-            cache->root_sid = sid;
+        if (pid == root_pid && cache != NULL) {
+            if (sid == root_pid && pgid == root_pid) {
+                cache->root_sid = sid;
+            } else {
+                /* Root is not a session leader: disable session caching & retain full scan */
+                cache->root_sid = -1;
+                cache->len = 0;
+                cache_lookup_active = 0;
+            }
         }
 
         if (count == cap) {
@@ -406,7 +504,22 @@ int observer_check_containment(
         count++;
     }
 
+    int cache_populate_active = (
+        cache_requested &&
+        cache != NULL &&
+        cache->root_sid > 0 &&
+        cache->root_sid == root_pid &&
+        pgid == root_pid
+    );
+    if (stats_out) stats_out->session_cache_active = cache_populate_active ? 1 : 0;
+
     if (rc == 0) {
+        /* Evict any previously cached PID that exited before this step */
+        if (cache != NULL && cache_lookup_active) {
+            int32_t ev = cache_sweep_unseen(cache);
+            if (stats_out) stats_out->cache_evictions = ev;
+        }
+
         /* Exact fixed-point descendant expansion matching Python reference */
         int changed = 1;
         while (changed) {
@@ -447,8 +560,7 @@ int observer_check_containment(
                 }
                 out_live_pids[(*out_live_len)++] = entries[i].pid;
             } else if (
-                cache_enabled &&
-                cache->root_sid > 0 &&
+                cache_populate_active &&
                 is_live_state &&
                 entries[i].pid != root_pid &&
                 entries[i].pgid != pgid &&
@@ -457,13 +569,15 @@ int observer_check_containment(
                 entries[i].sid >= 0 &&
                 entries[i].sid != cache->root_sid
             ) {
-                if (cache_add_or_update(cache, entries[i].pid, entries[i].ino) == 0) {
-                    cache_dirty = 1;
+                if (cache_add_or_update(cache, entries[i].pid, entries[i].ino) != 0) {
+                    rc = -12;
+                    break;
                 }
+                cache_dirty = 1;
             }
         }
 
-        if (cache_dirty && cache->len > 1) {
+        if (rc == 0 && cache_dirty && cache->len > 1) {
             qsort(cache->items, cache->len, sizeof(UnrelatedEntry), cmp_unrelated);
         }
 

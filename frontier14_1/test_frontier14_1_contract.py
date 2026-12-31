@@ -642,5 +642,253 @@ class Frontier141ContractTests(unittest.TestCase):
         self.assertEqual(fd_before, fd_after, f"FD leak detected: before={fd_before}, after={fd_after}")
 
 
+
+    def test_20_enumeration_and_native_read_failures_fail_closed(self):
+        """Finding 1: proc directory enumeration and read/truncation failures always fail closed."""
+        # 1. Missing/unopenable proc_root fails closed (never succeeds)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            missing_proc = base / "does_not_exist"
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=missing_proc, use_native=True)
+                sampler.set_process_group(101)
+                with self.assertRaises(RuntimeError):
+                    sampler.start()
+                self.assertTrue(any("process_containment_check:OSError" in e for e in sampler.errors), sampler.errors)
+
+        # 2. Truncated /proc/<pid>/cgroup (> 16 KiB) fails closed
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            (proc_dir / "101").mkdir(parents=True)
+            (proc_dir / "101" / "stat").write_text("101 (ok) S 1 101 101 0\n", encoding="ascii")
+            (proc_dir / "101" / "cgroup").write_text("0::/" + ("a" * 20000) + "\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True)
+                sampler.set_process_group(101)
+                with self.assertRaises(RuntimeError):
+                    sampler.start()
+                self.assertTrue(any("truncated procfs read" in e for e in sampler.errors), sampler.errors)
+
+        # 3. Unreadable /proc/<pid>/stat (non-root EACCES) fails closed when uid != 0
+        if os.name == "posix" and os.getuid() != 0:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                root = base / "trial"
+                producer = root / "producer"
+                producer.mkdir(parents=True)
+                for p in (root, producer):
+                    (p / "memory.current").write_text("4096\n", encoding="ascii")
+                proc_dir = base / "proc"
+                (proc_dir / "101").mkdir(parents=True)
+                stat_file = proc_dir / "101" / "stat"
+                stat_file.write_text("101 (ok) S 1 101 101 0\n", encoding="ascii")
+                (proc_dir / "101" / "cgroup").write_text("0::/trial/producer\n", encoding="ascii")
+                os.chmod(stat_file, 0o000)
+                try:
+                    with patch.object(runtime, "CGROUP_ROOT", base):
+                        sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True)
+                        sampler.set_process_group(101)
+                        with self.assertRaises(RuntimeError):
+                            sampler.start()
+                        self.assertTrue(any("failed reading /proc/101/stat" in e for e in sampler.errors), sampler.errors)
+                finally:
+                    os.chmod(stat_file, 0o600)
+
+        # 4. Empty or truncated memory.current fails closed
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            (root / "memory.current").write_text("", encoding="ascii")
+            (producer / "memory.current").write_text("4096\n", encoding="ascii")
+            with self.assertRaises(ValueError):
+                runtime._read_current(root)
+            (root / "memory.current").write_text("9" * 80 + "\n", encoding="ascii")
+            with self.assertRaises(OSError):
+                runtime._read_current(root)
+
+    def test_21_compiled_helper_provenance_and_binary_verification(self):
+        """Finding 2: compiled helper lives in private 0700 dir, passes binary identity verification, and records provenance."""
+        prov = runtime.native_observer_provenance()
+        self.assertTrue(prov["native_available"], prov)
+        self.assertTrue(prov["binary_verified"], prov)
+        self.assertEqual(prov["private_build_dir_mode"], "0700")
+        self.assertRegex(prov["source_sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(prov["binary_sha256"], r"^[0-9a-f]{64}$")
+        self.assertIsNotNone(prov["compiler_path"])
+
+        # Negative binary verification checks: non-0700 dir, symlink, and group/world-writable file
+        uid = os.getuid()
+        with tempfile.TemporaryDirectory() as td:
+            bad_dir = Path(td) / "world_readable"
+            bad_dir.mkdir()
+            os.chmod(bad_dir, 0o755)
+            f = bad_dir / "helper.so"
+            f.write_bytes(b"ELF")
+            os.chmod(f, 0o500)
+            with self.assertRaises(PermissionError):
+                runtime._verify_compiled_binary(bad_dir, f, uid)
+
+            good_dir = Path(td) / "private_dir"
+            good_dir.mkdir()
+            os.chmod(good_dir, 0o700)
+            target = good_dir / "real.so"
+            target.write_bytes(b"ELF")
+            os.chmod(target, 0o500)
+            sym = good_dir / "link.so"
+            sym.symlink_to(target)
+            with self.assertRaises(OSError):
+                runtime._verify_compiled_binary(good_dir, sym, uid)
+
+            writable = good_dir / "writable.so"
+            writable.write_bytes(b"ELF")
+            os.chmod(writable, 0o777)
+            with self.assertRaises(PermissionError):
+                runtime._verify_compiled_binary(good_dir, writable, uid)
+
+            digest = runtime._verify_compiled_binary(good_dir, target, uid)
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+        # Verify provenance propagates through stop() -> sampling_diagnostics() -> collect_hierarchical_accounting()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+                (p / "memory.peak").write_text("8192\n", encoding="ascii")
+                (p / "cpu.stat").write_text("usage_usec 100\nuser_usec 60\nsystem_usec 40\n", encoding="ascii")
+                (p / "io.stat").write_text("8:0 rbytes=10 wbytes=20\n", encoding="ascii")
+            proc_dir = base / "proc"
+            (proc_dir / "5000").mkdir(parents=True)
+            (proc_dir / "5000" / "stat").write_text("5000 (agent) S 1 5000 5000 0\n", encoding="ascii")
+            (proc_dir / "5000" / "cgroup").write_text("0::/trial/producer\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True, session_cache_mode=2)
+                sampler.set_process_group(5000)
+                sampler.start()
+                time.sleep(0.06)
+                receipt = sampler.stop()
+            self.assertIn("observer_provenance", receipt)
+            self.assertTrue(receipt["observer_provenance"]["binary_verified"])
+            self.assertEqual(receipt["observer_provenance"]["binary_sha256"], prov["binary_sha256"])
+            self.assertIn("observer_provenance", receipt["sampling_diagnostics"])
+            wall_ms = (receipt["trial_end_monotonic_s"] - receipt["trial_start_monotonic_s"]) * 1000.0
+            acct = runtime.collect_hierarchical_accounting(root, producer, receipt, wall_ms, interval_ms=10)
+            self.assertEqual(acct["observer_provenance"]["binary_sha256"], prov["binary_sha256"])
+
+    def test_22_cached_observer_lifecycle_transitions_and_full_scan_fallback(self):
+        """Finding 3: non-session-leader root retains full scan; exited PIDs are evicted; terminal stop() runs full scan."""
+        # 1. Non-session-leader root (sid=999 != root_pid=5000) MUST retain full scan (no caching)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            for pid, ppid, pgid, sid, cg in (
+                (1, 0, 1, 1, "/init.scope"),
+                (42, 1, 42, 42, "/system.slice/svc"),
+                (5000, 999, 5000, 999, "/trial/producer"),
+            ):
+                (proc_dir / str(pid)).mkdir(parents=True)
+                (proc_dir / str(pid) / "stat").write_text(f"{pid} (p) S {ppid} {pgid} {sid} 0\n", encoding="ascii")
+                (proc_dir / str(pid) / "cgroup").write_text(f"0::{cg}\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True, session_cache_mode=2)
+                sampler.set_process_group(5000)
+                sampler._check_processes()
+                sampler._check_processes()
+                self.assertEqual(sampler.observer_backend, "native_c_full_scan")
+                self.assertEqual(sampler.observer_stats["cache_hits"], 0)
+                sampler._release_resources()
+
+        # 2. Exited unrelated PID is evicted via mark-and-sweep, so subsequent reuse is caught even on reuse
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            for pid, ppid, pgid, sid, cg in (
+                (1, 0, 1, 1, "/init.scope"),
+                (77, 1, 77, 77, "/system.slice/old"),
+                (5000, 1, 5000, 5000, "/trial/producer"),
+            ):
+                (proc_dir / str(pid)).mkdir(parents=True)
+                (proc_dir / str(pid) / "stat").write_text(f"{pid} (p) S {ppid} {pgid} {sid} 0\n", encoding="ascii")
+                (proc_dir / str(pid) / "cgroup").write_text(f"0::{cg}\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True, session_cache_mode=2)
+                sampler.set_process_group(5000)
+                # Step 1: caches 1 and 77
+                sampler._check_processes()
+                # Step 2: 77 exits -> must be evicted!
+                (proc_dir / "77" / "stat").unlink()
+                (proc_dir / "77" / "cgroup").unlink()
+                (proc_dir / "77").rmdir()
+                sampler._check_processes()
+                self.assertGreaterEqual(sampler.observer_stats["cache_evictions"], 1)
+                # Step 3: 77 reappears as an escaped descendant of 5000
+                (proc_dir / "77").mkdir()
+                (proc_dir / "77" / "stat").write_text("77 (new) S 5000 5000 5000 0\n", encoding="ascii")
+                (proc_dir / "77" / "cgroup").write_text("0::/outside/reused\n", encoding="ascii")
+                sampler._check_processes()
+                self.assertIn(77, sampler.escaped_pids)
+                sampler._release_resources()
+
+        # 3. Terminal stop() always executes a full uncached reconciliation scan (full_scans >= 2)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            for pid, ppid, pgid, sid, cg in (
+                (1, 0, 1, 1, "/init.scope"),
+                (5000, 1, 5000, 5000, "/trial/producer"),
+            ):
+                (proc_dir / str(pid)).mkdir(parents=True)
+                (proc_dir / str(pid) / "stat").write_text(f"{pid} (p) S {ppid} {pgid} {sid} 0\n", encoding="ascii")
+                (proc_dir / str(pid) / "cgroup").write_text(f"0::{cg}\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True, session_cache_mode=2)
+                sampler.set_process_group(5000)
+                sampler.start()
+                time.sleep(0.05)
+                receipt = sampler.stop()
+            self.assertGreaterEqual(receipt["observer_stats"]["full_scans"], 2)
+
+    def test_23_reproducible_benchmark_distinguishes_actual_and_synthetic(self):
+        """Finding 4: reproducible benchmark source exists and separates actual Linux vs synthetic observations."""
+        bench_path = Path(__file__).resolve().with_name("benchmark_observer.py")
+        self.assertTrue(bench_path.is_file())
+        spec = importlib.util.spec_from_file_location("benchmark_observer_test", bench_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.BASELINE_REF, "06eaa873615d72ae26ea10aacafab20cc27e2c55")
+        self.assertTrue(callable(mod.run_actual_linux_cohort))
+        self.assertTrue(callable(mod.run_synthetic_320pid_cohort))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

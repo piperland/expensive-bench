@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO_ROOT / "frontier14_1"))
 import runner as production_runner  # noqa: E402
 from runtime import (  # noqa: E402
     HierarchySampler,
+    native_observer_provenance,
     cleanup_hierarchy,
     collect_hierarchical_accounting,
     prepare_trial_hierarchy,
@@ -211,6 +212,7 @@ def main() -> int:
         "calibration_id": uuid.uuid4().hex,
         "parent": str(args.parent.resolve()),
         "sample_interval_ms": INTERVAL_MS,
+        "observer_provenance": native_observer_provenance(),
         "measurement_contract": {
             "max_sampling_overhead_ratio": 0.05,
             "min_memory_sample_coverage_ratio": 0.90,

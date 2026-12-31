@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import ctypes
 import hashlib
 import math
 import os
+import shutil
+import stat as stat_mod
 import subprocess
 import tempfile
 import threading
@@ -15,11 +18,35 @@ REQUIRED_CONTROLLERS = ("cpu", "memory", "io")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC_ROOT = Path("/proc")
 _NATIVE_SOURCE = Path(__file__).resolve().with_name("_proc_observer.c")
+_NATIVE_COMPILE_FLAGS = ("-std=c11", "-O3", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror")
 _NATIVE_LOCK = threading.Lock()
 _NATIVE_LOADED = False
 _NATIVE_OBSERVER: _NativeObserver | None = None
 _NATIVE_BUILD_ERROR: str | None = None
-_NATIVE_BUILD_MS: float | None = None
+_NATIVE_PROVENANCE: dict[str, Any] = {
+    "native_available": False,
+    "source_path": str(_NATIVE_SOURCE),
+    "source_sha256": None,
+    "binary_sha256": None,
+    "binary_verified": False,
+    "private_build_dir_mode": None,
+    "compiler_path": None,
+    "compiler_version": None,
+    "compile_flags": list(_NATIVE_COMPILE_FLAGS),
+    "compile_elapsed_ms": None,
+    "build_error": None,
+}
+_PRIVATE_BUILD_DIR: Path | None = None
+
+
+def _cleanup_private_build_dir() -> None:
+    global _PRIVATE_BUILD_DIR
+    if _PRIVATE_BUILD_DIR is not None:
+        shutil.rmtree(_PRIVATE_BUILD_DIR, ignore_errors=True)
+        _PRIVATE_BUILD_DIR = None
+
+
+atexit.register(_cleanup_private_build_dir)
 
 
 class _StepStats(ctypes.Structure):
@@ -27,6 +54,7 @@ class _StepStats(ctypes.Structure):
         ("dir_entries_scanned", ctypes.c_int32),
         ("stat_files_read", ctypes.c_int32),
         ("cache_hits", ctypes.c_int32),
+        ("cache_evictions", ctypes.c_int32),
         ("cgroup_files_read", ctypes.c_int32),
         ("error_code", ctypes.c_int32),
         ("error_pid", ctypes.c_int32),
@@ -35,8 +63,9 @@ class _StepStats(ctypes.Structure):
 
 
 class _NativeObserver:
-    def __init__(self, so_path: Path):
+    def __init__(self, so_path: Path, provenance: dict[str, Any]):
         self.so_path = so_path
+        self.provenance = dict(provenance)
         lib = ctypes.CDLL(str(so_path))
         lib.observer_cache_new.argtypes = []
         lib.observer_cache_new.restype = ctypes.c_void_p
@@ -63,7 +92,10 @@ class _NativeObserver:
         self._lib = lib
 
     def cache_new(self) -> ctypes.c_void_p:
-        return self._lib.observer_cache_new()
+        handle = self._lib.observer_cache_new()
+        if not handle:
+            raise MemoryError("native observer cache allocation failed")
+        return handle
 
     def cache_free(self, handle: ctypes.c_void_p | None) -> None:
         if handle:
@@ -110,11 +142,20 @@ class _NativeObserver:
             "dir_entries_scanned": int(stats.dir_entries_scanned),
             "stat_files_read": int(stats.stat_files_read),
             "cache_hits": int(stats.cache_hits),
+            "cache_evictions": int(stats.cache_evictions),
             "cgroup_files_read": int(stats.cgroup_files_read),
             "session_cache_active": int(stats.session_cache_active),
         }
         if rc != 0:
             pid = int(stats.error_pid)
+            if rc == -10:
+                raise OSError("failed to open proc root directory")
+            if rc == -11:
+                raise OSError("failed to fdopendir proc root directory")
+            if rc == -12:
+                raise MemoryError("native proc observer allocation failed")
+            if rc == -13:
+                raise OSError("proc directory enumeration error during readdir")
             if rc == -22:
                 raise ValueError(f"malformed /proc/{pid}/stat")
             if rc == -23:
@@ -123,6 +164,8 @@ class _NativeObserver:
                 raise OSError(f"failed reading /proc/{pid}/stat (rc={rc})")
             if rc == -24:
                 raise OSError(f"failed reading /proc/{pid}/cgroup (rc={rc})")
+            if rc == -25:
+                raise OSError(f"truncated procfs read for PID {pid}")
             if rc in (-30, -31):
                 raise RuntimeError(f"observer output buffer overflow (rc={rc}, max_out={max_out})")
             raise OSError(f"native proc observer error (rc={rc})")
@@ -134,9 +177,48 @@ class _NativeObserver:
         )
 
 
+def _verify_compiled_binary(build_dir: Path, so_path: Path, expected_uid: int) -> str:
+    """Verify private 0700 directory, non-symlink regular file ownership/mode, and return SHA-256."""
+    dir_st = os.lstat(build_dir)
+    if not stat_mod.S_ISDIR(dir_st.st_mode):
+        raise PermissionError("observer build directory is not a directory")
+    if dir_st.st_uid != expected_uid or stat_mod.S_IMODE(dir_st.st_mode) != 0o700:
+        raise PermissionError(
+            f"observer build directory must be owned by uid {expected_uid} with mode 0700"
+        )
+    o_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(so_path), o_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode):
+            raise PermissionError("compiled observer artifact is not a regular file")
+        if st.st_uid != expected_uid:
+            raise PermissionError(f"compiled observer artifact uid mismatch: {st.st_uid} != {expected_uid}")
+        if stat_mod.S_IMODE(st.st_mode) & 0o022:
+            raise PermissionError("compiled observer artifact is group- or world-writable")
+        hasher = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        digest = hasher.hexdigest()
+    finally:
+        os.close(fd)
+    if len(digest) != 64:
+        raise ValueError("compiled observer digest invalid")
+    return digest
+
+
+def native_observer_provenance() -> dict[str, Any]:
+    """Return a copy of the compiled native observer provenance metadata."""
+    load_native_observer()
+    return dict(_NATIVE_PROVENANCE)
+
+
 def load_native_observer() -> _NativeObserver | None:
-    """Compile (once per source digest) and load the native C11 procfs observer."""
-    global _NATIVE_LOADED, _NATIVE_OBSERVER, _NATIVE_BUILD_ERROR, _NATIVE_BUILD_MS
+    """Compile into a private 0700 directory, verify binary identity, and load the native C11 observer."""
+    global _NATIVE_LOADED, _NATIVE_OBSERVER, _PRIVATE_BUILD_DIR, _NATIVE_BUILD_ERROR
     if _NATIVE_LOADED:
         return _NATIVE_OBSERVER
     with _NATIVE_LOCK:
@@ -144,48 +226,52 @@ def load_native_observer() -> _NativeObserver | None:
             return _NATIVE_OBSERVER
         _NATIVE_LOADED = True
         if os.name != "posix" or not _NATIVE_SOURCE.is_file():
-            _NATIVE_BUILD_ERROR = "native_source_unavailable"
+            _NATIVE_PROVENANCE["build_error"] = "native_source_unavailable"
             return None
         try:
             src_bytes = _NATIVE_SOURCE.read_bytes()
-            digest = hashlib.sha256(src_bytes).hexdigest()[:16]
-            uid = os.getuid() if hasattr(os, "getuid") else 0
-            so_path = Path(tempfile.gettempdir()) / f"frontier14_1_proc_observer_{uid}_{digest}.so"
-            if not so_path.is_file():
-                t0 = time.monotonic()
-                tmp_so = Path(tempfile.gettempdir()) / f".frontier14_1_proc_observer_{uid}_{os.getpid()}_{digest}.so"
-                try:
-                    subprocess.run(
-                        [
-                            "cc",
-                            "-std=c11",
-                            "-O3",
-                            "-shared",
-                            "-fPIC",
-                            "-Wall",
-                            "-Wextra",
-                            "-Werror",
-                            str(_NATIVE_SOURCE),
-                            "-o",
-                            str(tmp_so),
-                        ],
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                    os.replace(tmp_so, so_path)
-                finally:
-                    if tmp_so.exists():
-                        try:
-                            tmp_so.unlink()
-                        except OSError:
-                            pass
-                _NATIVE_BUILD_MS = (time.monotonic() - t0) * 1000.0
-            else:
-                _NATIVE_BUILD_MS = 0.0
-            _NATIVE_OBSERVER = _NativeObserver(so_path)
+            source_sha256 = hashlib.sha256(src_bytes).hexdigest()
+            _NATIVE_PROVENANCE["source_sha256"] = source_sha256
+            uid = os.getuid()
+            compiler_path = shutil.which("cc")
+            if not compiler_path:
+                raise FileNotFoundError("cc compiler not found in PATH")
+            _NATIVE_PROVENANCE["compiler_path"] = compiler_path
+            ver = subprocess.run([compiler_path, "--version"], capture_output=True, text=True, check=False)
+            if ver.returncode == 0 and ver.stdout:
+                _NATIVE_PROVENANCE["compiler_version"] = ver.stdout.splitlines()[0].strip()
+
+            build_dir = Path(tempfile.mkdtemp(prefix=f"frontier14_1_obs_{uid}_"))
+            os.chmod(build_dir, 0o700)
+            _PRIVATE_BUILD_DIR = build_dir
+            _NATIVE_PROVENANCE["private_build_dir_mode"] = "0700"
+
+            so_path = build_dir / f"proc_observer_{source_sha256[:16]}.so"
+            t0 = time.monotonic()
+            subprocess.run(
+                [compiler_path, *_NATIVE_COMPILE_FLAGS, str(_NATIVE_SOURCE), "-o", str(so_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            os.chmod(so_path, 0o500)
+            compile_ms = (time.monotonic() - t0) * 1000.0
+            binary_sha256 = _verify_compiled_binary(build_dir, so_path, uid)
+            _NATIVE_PROVENANCE.update({
+                "native_available": True,
+                "binary_sha256": binary_sha256,
+                "binary_verified": True,
+                "compile_elapsed_ms": round(compile_ms, 3),
+                "build_error": None,
+            })
+            _NATIVE_OBSERVER = _NativeObserver(so_path, _NATIVE_PROVENANCE)
         except Exception as exc:
             _NATIVE_BUILD_ERROR = f"{type(exc).__name__}:{exc}"
+            _NATIVE_PROVENANCE.update({
+                "native_available": False,
+                "binary_verified": False,
+                "build_error": _NATIVE_BUILD_ERROR,
+            })
             _NATIVE_OBSERVER = None
         return _NATIVE_OBSERVER
 
@@ -320,22 +406,38 @@ def _read_scope(path: Path, prefix: str = "") -> dict[str, int]:
     }
 
 
+def _read_all_fd(fd: int, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while total < max_bytes:
+        chunk = os.read(fd, min(4096, max_bytes - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+    if os.read(fd, 1):
+        raise OSError(f"truncated read for {label} (exceeded {max_bytes} bytes)")
+    return b"".join(chunks)
+
+
 def _read_current(path: Path) -> int:
     fd = os.open(str(path / "memory.current"), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     try:
-        raw = os.read(fd, 64)
+        raw = _read_all_fd(fd, 64, str(path / "memory.current"))
     finally:
         os.close(fd)
     text = raw.decode("ascii").strip()
-    if not text.isdecimal():
+    if not text or not text.isdecimal():
         raise ValueError(f"invalid memory.current at {path}: {text!r}")
     return int(text)
 
 
 def _read_current_fd(fd: int, path: Path) -> int:
     raw = os.pread(fd, 64, 0)
+    if not raw or len(raw) >= 64:
+        raise ValueError(f"invalid or truncated memory.current at {path}: {raw!r}")
     text = raw.decode("ascii").strip()
-    if not text.isdecimal():
+    if not text or not text.isdecimal():
         raise ValueError(f"invalid memory.current at {path}: {text!r}")
     return int(text)
 
@@ -343,7 +445,7 @@ def _read_current_fd(fd: int, path: Path) -> int:
 def _proc_cgroup_path(pid: int, proc_root: Path = PROC_ROOT) -> str | None:
     fd = os.open(f"{proc_root}/{pid}/cgroup", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     try:
-        raw = os.read(fd, 4096)
+        raw = _read_all_fd(fd, 65536, f"{proc_root}/{pid}/cgroup")
     finally:
         os.close(fd)
     text = raw.decode("ascii")
@@ -370,7 +472,7 @@ def _proc_processes(proc_root: Path = PROC_ROOT) -> dict[int, tuple[int, int, st
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 try:
-                    raw = os.read(fd, 1024)
+                    raw = _read_all_fd(fd, 4096, f"{proc_root}/{pid}/stat")
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 finally:
@@ -454,7 +556,9 @@ class HierarchySampler:
             "dir_entries_scanned": 0,
             "stat_files_read": 0,
             "cache_hits": 0,
+            "cache_evictions": 0,
             "cgroup_files_read": 0,
+            "full_scans": 0,
         }
 
     def __del__(self) -> None:
@@ -479,6 +583,12 @@ class HierarchySampler:
             except Exception:
                 pass
             self._native_cache = None
+
+    def _build_provenance(self) -> dict[str, Any]:
+        base = dict(_NATIVE_PROVENANCE)
+        base["backend"] = self.observer_backend
+        base["session_cache_mode_configured"] = self._session_cache_mode
+        return base
 
     def set_process_group(self, pgid: int) -> None:
         self.pgid = pgid
@@ -550,6 +660,7 @@ class HierarchySampler:
         self.observed_pids.update(live_pids)
         self.observer_stats["stat_files_read"] += len(processes)
         self.observer_stats["dir_entries_scanned"] += len(processes)
+        self.observer_stats["full_scans"] += 1
         for pid in sorted(live_pids):
             try:
                 actual = (
@@ -565,27 +676,33 @@ class HierarchySampler:
             else:
                 self.placement_observations += 1
 
-    def _check_processes(self) -> None:
+    def _check_processes(self, *, force_full_scan: bool = False) -> None:
         if self.pgid is None or self.root_pid is None:
             return
         try:
             if self._use_native_fast_path():
+                cache_mode = 0 if force_full_scan else self._session_cache_mode
                 live_pids, escaped_pids, placement_obs, stats = self._native_lib.check_containment(
                     self._proc_root_bytes,
                     self.root_pid,
                     self.pgid,
                     self._producer_cgroup_bytes,
                     self.observed_pids,
-                    self._native_cache,
-                    self._session_cache_mode,
+                    None if force_full_scan else self._native_cache,
+                    cache_mode,
                 )
-                self.observer_backend = (
-                    "native_c_session_cached" if stats["session_cache_active"] else "native_c_full_scan"
-                )
+                if not force_full_scan:
+                    self.observer_backend = (
+                        "native_c_session_cached" if stats["session_cache_active"] else "native_c_full_scan"
+                    )
+                elif self.observer_backend == "uninitialized":
+                    self.observer_backend = "native_c_full_scan"
+                if force_full_scan or not stats["session_cache_active"] or stats["cache_hits"] == 0:
+                    self.observer_stats["full_scans"] += 1
                 self.observed_pids.update(live_pids)
                 self.escaped_pids.update(escaped_pids)
                 self.placement_observations += placement_obs
-                for key in ("dir_entries_scanned", "stat_files_read", "cache_hits", "cgroup_files_read"):
+                for key in ("dir_entries_scanned", "stat_files_read", "cache_hits", "cache_evictions", "cgroup_files_read"):
                     self.observer_stats[key] += stats[key]
             else:
                 self._check_processes_python()
@@ -593,7 +710,7 @@ class HierarchySampler:
             with self._lock:
                 self.errors.append(f"process_containment_check:{type(exc).__name__}:{exc}")
 
-    def _sample(self) -> None:
+    def _sample(self, *, force_full_scan: bool = False) -> None:
         sample_started = time.monotonic()
         read_started = sample_started
         try:
@@ -613,7 +730,7 @@ class HierarchySampler:
                 self.errors.append(f"memory_current:{type(exc).__name__}:{exc}")
         read_elapsed_ms = (time.monotonic() - read_started) * 1000.0
         check_started = time.monotonic()
-        self._check_processes()
+        self._check_processes(force_full_scan=force_full_scan)
         check_elapsed_ms = (time.monotonic() - check_started) * 1000.0
         sample_elapsed_ms = (time.monotonic() - sample_started) * 1000.0
         control_elapsed_ms = max(0.0, sample_elapsed_ms - read_elapsed_ms - check_elapsed_ms)
@@ -651,6 +768,7 @@ class HierarchySampler:
                     "sampling_control_and_bookkeeping": self.sampling_control_overhead_ms,
                 },
                 "observer_backend": self.observer_backend,
+                "observer_provenance": self._build_provenance(),
                 "observer_stats": dict(self.observer_stats),
                 "observed_pids": sorted(self.observed_pids),
                 "placement_observations": self.placement_observations,
@@ -664,7 +782,8 @@ class HierarchySampler:
         if self.thread.is_alive():
             with self._lock:
                 self.errors.append("memory_sampler_thread_did_not_stop")
-        self._sample()
+        # Final sample always executes a full uncached containment scan for terminal reconciliation.
+        self._sample(force_full_scan=True)
         self._release_resources()
         with self._lock:
             root_samples = list(self.samples_root)
@@ -688,6 +807,7 @@ class HierarchySampler:
                 "sampling_control_and_bookkeeping": self.sampling_control_overhead_ms,
             },
             "observer_backend": self.observer_backend,
+            "observer_provenance": self._build_provenance(),
             "observer_stats": dict(self.observer_stats),
             "observed_pids": sorted(self.observed_pids),
             "placement_observations": self.placement_observations,
@@ -780,6 +900,7 @@ def sampling_diagnostics(sampler_receipt: dict[str, Any], interval_ms: int = 25)
         "producer_memory_residency_mib_s": None,
         "overhead_components_ms": sampler_receipt.get("overhead_components_ms"),
         "observer_backend": sampler_receipt.get("observer_backend"),
+        "observer_provenance": sampler_receipt.get("observer_provenance"),
         "observer_stats": sampler_receipt.get("observer_stats"),
         "failure_reasons": list(sampler_receipt.get("errors") or []),
         "valid": False,
@@ -851,6 +972,7 @@ def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt:
         "trial_root": root_values,
         "nested_producer": producer_values,
         "sampling_diagnostics": diagnostics,
+        "observer_provenance": diagnostics.get("observer_provenance"),
         "scope_disclosure": "Cgroup resource counters cover the trial-root/producer hierarchy from verified placement through the final sample. Observer overhead includes initial/final cgroup reads, containment checks, and active sampling bookkeeping; observer wall duration spans the same actual interval and is not padded. Runner clone, cgroup setup/placement, independent host verification, and cgroup removal remain outside the cgroup. Outer end-to-end wall is measured separately; full lifecycle resource economics are not qualified.",
         "complete_lifecycle_economics_qualified": False,
     }
