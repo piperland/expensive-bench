@@ -443,5 +443,204 @@ class Frontier141ContractTests(unittest.TestCase):
         self.assertIn("sampling_overhead_exceeds_5_percent", diagnostics["failure_reasons"])
 
 
+
+    def test_17_native_and_python_reference_parity_on_complex_proc_tree(self):
+        """Deterministic parity across Python reference, native full-scan, and native session-cached modes."""
+        native = runtime.load_native_observer()
+        self.assertIsNotNone(native, f"native observer failed to compile: {runtime._NATIVE_BUILD_ERROR}")
+
+        def build_proc(proc_dir: Path) -> None:
+            proc_dir.mkdir()
+            entries = [
+                # Unrelated system processes in other sessions (sid != 5000)
+                (1, "(systemd)", "S", 0, 1, 1, "/init.scope"),
+                (2, "(kthreadd)", "S", 0, 0, 0, "/"),
+                (42, "(svc (nested) name)", "S", 1, 42, 42, "/system.slice/svc.service"),
+                (77, "(reusable-unrelated)", "S", 1, 77, 77, "/system.slice/old.service"),
+                # Target tree: root=5000 (sid=5000, pgid=5000)
+                (5000, "(coding_agent (v1))", "S", 100, 5000, 5000, "/trial/producer"),
+                (5001, "(child worker)", "R", 5000, 5000, 5000, "/trial/producer"),
+                (5002, "(grandchild)", "S", 5001, 5000, 5000, "/trial/producer/nested"),
+                # Reparented to PID 1, still in pgid 5000
+                (5003, "(reparented)", "S", 1, 5000, 5000, "/trial/producer"),
+                # Zombie & dead descendants must be ignored
+                (5004, "(zombie)", "Z", 5000, 5000, 5000, "/outside"),
+                (5005, "(dead)", "X", 5000, 5000, 5000, "/outside"),
+                # Descendant that called setsid() and escaped cgroup
+                (5006, "(escaped-child)", "S", 5001, 5006, 5006, "/outside/escaped"),
+            ]
+            for pid, comm, st, ppid, pgid, sid, cg in entries:
+                d = proc_dir / str(pid)
+                d.mkdir()
+                (d / "stat").write_text(f"{pid} {comm} {st} {ppid} {pgid} {sid} 0 -1 0\n", encoding="ascii")
+                (d / "cgroup").write_text(f"0::{cg}\n", encoding="ascii")
+
+        def run_mode(use_native: bool, cache_mode: int):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                root = base / "trial"
+                producer = root / "producer"
+                producer.mkdir(parents=True)
+                for p in (root, producer):
+                    (p / "memory.current").write_text("4096\n", encoding="ascii")
+                proc_dir = base / "proc"
+                build_proc(proc_dir)
+
+                with patch.object(runtime, "CGROUP_ROOT", base):
+                    sampler = runtime.HierarchySampler(
+                        root,
+                        producer,
+                        interval_ms=25,
+                        proc_root=proc_dir,
+                        use_native=use_native,
+                        session_cache_mode=cache_mode,
+                    )
+                    sampler.set_process_group(5000)
+                    # Sample 1: populates cache in session_cache_mode=2
+                    sampler._check_processes()
+                    s1 = (sorted(sampler.observed_pids), sorted(sampler.escaped_pids), sampler.placement_observations, list(sampler.errors))
+
+                    # Sample 2: simulate PID 77 exiting and being recycled with a fresh directory inode as an escaped child of 5000!
+                    old77 = proc_dir / "77"
+                    (old77 / "stat").unlink()
+                    (old77 / "cgroup").unlink()
+                    old77.rmdir()
+                    # Create a spacer directory so tmpfs/ext4 allocates a distinct inode before recreating 77
+                    (base / "inode_spacer").mkdir()
+                    new77 = proc_dir / "77"
+                    new77.mkdir()
+                    (new77 / "stat").write_text("77 (recycled-child) S 5000 5000 5000 0 -1 0\n", encoding="ascii")
+                    (new77 / "cgroup").write_text("0::/outside/recycled\n", encoding="ascii")
+
+                    sampler._check_processes()
+                    s2 = (sorted(sampler.observed_pids), sorted(sampler.escaped_pids), sampler.placement_observations, list(sampler.errors))
+                    stats = dict(sampler.observer_stats)
+                    sampler._release_resources()
+                    return s1, s2, stats
+
+        py_s1, py_s2, _ = run_mode(use_native=False, cache_mode=0)
+        c_full_s1, c_full_s2, _ = run_mode(use_native=True, cache_mode=0)
+        c_cached_s1, c_cached_s2, c_cached_stats = run_mode(use_native=True, cache_mode=2)
+
+        self.assertEqual(py_s1, ([5000, 5001, 5002, 5003, 5006], [5006], 4, []))
+        self.assertEqual(c_full_s1, py_s1)
+        self.assertEqual(c_cached_s1, py_s1)
+
+        # Sample 2 must detect recycled PID 77 as both observed and escaped in ALL three modes!
+        self.assertEqual(py_s2, ([77, 5000, 5001, 5002, 5003, 5006], [77, 5006], 8, []))
+        self.assertEqual(c_full_s2, py_s2)
+        self.assertEqual(c_cached_s2, py_s2)
+        # Verify cache actually hit on the 3 unchanged unrelated PIDs (1, 2, 42) in sample 2
+        self.assertEqual(c_cached_stats["cache_hits"], 3)
+
+    def test_18_native_observer_negative_fail_closed_regressions(self):
+        """Malformed /proc/<pid>/stat, missing 0:: cgroup line, and mid-run escapes must fail closed."""
+        # 1. Malformed stat
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            (proc_dir / "101").mkdir(parents=True)
+            (proc_dir / "101" / "stat").write_text("101 (broken_no_rparen S 1 101 101\n", encoding="ascii")
+            (proc_dir / "101" / "cgroup").write_text("0::/trial/producer\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True)
+                sampler.set_process_group(101)
+                with self.assertRaises(RuntimeError):
+                    sampler.start()
+                self.assertTrue(any("malformed /proc/101/stat" in e for e in sampler.errors), sampler.errors)
+
+        # 2. Missing 0:: unified cgroup line
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            (proc_dir / "101").mkdir(parents=True)
+            (proc_dir / "101" / "stat").write_text("101 (ok) S 1 101 101 0\n", encoding="ascii")
+            (proc_dir / "101" / "cgroup").write_text("1:name=systemd:/trial/producer\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True)
+                sampler.set_process_group(101)
+                with self.assertRaises(RuntimeError):
+                    sampler.start()
+                self.assertTrue(any("no unified cgroup membership" in e for e in sampler.errors), sampler.errors)
+
+        # 3. Mid-run escape after clean start
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("4096\n", encoding="ascii")
+            proc_dir = base / "proc"
+            (proc_dir / "101").mkdir(parents=True)
+            (proc_dir / "101" / "stat").write_text("101 (ok) S 1 101 101 0\n", encoding="ascii")
+            (proc_dir / "101" / "cgroup").write_text("0::/trial/producer\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=10, proc_root=proc_dir, use_native=True, session_cache_mode=2)
+                sampler.set_process_group(101)
+                sampler.start()
+                time.sleep(0.03)
+                # Spawn a child outside the cgroup mid-run
+                (proc_dir / "102").mkdir()
+                (proc_dir / "102" / "stat").write_text("102 (escaped) S 101 101 101 0\n", encoding="ascii")
+                (proc_dir / "102" / "cgroup").write_text("0::/outside\n", encoding="ascii")
+                time.sleep(0.04)
+                receipt = sampler.stop()
+                self.assertIn(102, receipt["escaped_pids"])
+                self.assertFalse(receipt["sampling_diagnostics"]["valid"])
+                self.assertIn("producer_process_escaped_cgroup", receipt["sampling_diagnostics"]["failure_reasons"])
+
+    def test_19_native_observer_live_proc_parity_and_no_fd_leak(self):
+        """Verify live Linux /proc parity against Python reference and zero open FD leaks."""
+        if os.name != "posix" or not Path("/proc/self/cgroup").is_file():
+            self.skipTest("Linux /proc required")
+        self_cg = runtime._proc_cgroup_path(os.getpid())
+        self.assertIsNotNone(self_cg)
+        fd_before = len(os.listdir("/proc/self/fd"))
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rel = self_cg.lstrip("/") or "root"
+            producer = base / rel
+            root = producer.parent if producer.parent != base else base
+            producer.mkdir(parents=True, exist_ok=True)
+            for p in (root, producer):
+                (p / "memory.current").write_text("8192\n", encoding="ascii")
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(0.15)"],
+                start_new_session=True,
+            )
+            try:
+                with patch.object(runtime, "CGROUP_ROOT", base):
+                    py_s = runtime.HierarchySampler(root, producer, interval_ms=25, use_native=False)
+                    py_s.set_process_group(child.pid)
+                    py_s._check_processes()
+
+                    c_s = runtime.HierarchySampler(root, producer, interval_ms=25, use_native=True, session_cache_mode=1)
+                    c_s.set_process_group(child.pid)
+                    c_s.start()
+                    time.sleep(0.08)
+                    receipt = c_s.stop()
+                    py_s._release_resources()
+
+                self.assertEqual(sorted(py_s.observed_pids), receipt["observed_pids"])
+                self.assertEqual(sorted(py_s.escaped_pids), receipt["escaped_pids"])
+                self.assertEqual(receipt["observer_backend"], "native_c_session_cached")
+                self.assertGreaterEqual(receipt["observer_stats"]["cache_hits"], 1)
+            finally:
+                child.wait(timeout=5)
+        fd_after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(fd_before, fd_after, f"FD leak detected: before={fd_before}, after={fd_after}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

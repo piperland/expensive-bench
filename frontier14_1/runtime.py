@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import math
 import os
+import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -9,6 +13,181 @@ from typing import Any
 
 REQUIRED_CONTROLLERS = ("cpu", "memory", "io")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_ROOT = Path("/proc")
+_NATIVE_SOURCE = Path(__file__).resolve().with_name("_proc_observer.c")
+_NATIVE_LOCK = threading.Lock()
+_NATIVE_LOADED = False
+_NATIVE_OBSERVER: _NativeObserver | None = None
+_NATIVE_BUILD_ERROR: str | None = None
+_NATIVE_BUILD_MS: float | None = None
+
+
+class _StepStats(ctypes.Structure):
+    _fields_ = [
+        ("dir_entries_scanned", ctypes.c_int32),
+        ("stat_files_read", ctypes.c_int32),
+        ("cache_hits", ctypes.c_int32),
+        ("cgroup_files_read", ctypes.c_int32),
+        ("error_code", ctypes.c_int32),
+        ("error_pid", ctypes.c_int32),
+        ("session_cache_active", ctypes.c_int32),
+    ]
+
+
+class _NativeObserver:
+    def __init__(self, so_path: Path):
+        self.so_path = so_path
+        lib = ctypes.CDLL(str(so_path))
+        lib.observer_cache_new.argtypes = []
+        lib.observer_cache_new.restype = ctypes.c_void_p
+        lib.observer_cache_free.argtypes = [ctypes.c_void_p]
+        lib.observer_cache_free.restype = None
+        lib.observer_check_containment.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int32,
+            ctypes.POINTER(_StepStats),
+        ]
+        lib.observer_check_containment.restype = ctypes.c_int
+        self._lib = lib
+
+    def cache_new(self) -> ctypes.c_void_p:
+        return self._lib.observer_cache_new()
+
+    def cache_free(self, handle: ctypes.c_void_p | None) -> None:
+        if handle:
+            self._lib.observer_cache_free(handle)
+
+    def check_containment(
+        self,
+        proc_root_bytes: bytes,
+        root_pid: int,
+        pgid: int,
+        expected_cgroup_bytes: bytes,
+        observed_pids: set[int],
+        cache_handle: ctypes.c_void_p | None,
+        session_cache_mode: int,
+        max_out: int = 4096,
+    ) -> tuple[list[int], list[int], int, dict[str, int]]:
+        obs_count = len(observed_pids)
+        obs_arr = (ctypes.c_int32 * obs_count)(*sorted(observed_pids)) if obs_count else None
+        live_buf = (ctypes.c_int32 * max_out)()
+        esc_buf = (ctypes.c_int32 * max_out)()
+        live_len = ctypes.c_int32(0)
+        esc_len = ctypes.c_int32(0)
+        placement_obs = ctypes.c_int32(0)
+        stats = _StepStats()
+
+        rc = self._lib.observer_check_containment(
+            proc_root_bytes,
+            int(root_pid),
+            int(pgid),
+            expected_cgroup_bytes,
+            obs_arr,
+            obs_count,
+            cache_handle,
+            int(session_cache_mode),
+            live_buf,
+            ctypes.byref(live_len),
+            esc_buf,
+            ctypes.byref(esc_len),
+            ctypes.byref(placement_obs),
+            max_out,
+            ctypes.byref(stats),
+        )
+        stat_dict = {
+            "dir_entries_scanned": int(stats.dir_entries_scanned),
+            "stat_files_read": int(stats.stat_files_read),
+            "cache_hits": int(stats.cache_hits),
+            "cgroup_files_read": int(stats.cgroup_files_read),
+            "session_cache_active": int(stats.session_cache_active),
+        }
+        if rc != 0:
+            pid = int(stats.error_pid)
+            if rc == -22:
+                raise ValueError(f"malformed /proc/{pid}/stat")
+            if rc == -23:
+                raise ValueError(f"PID {pid} has no unified cgroup membership")
+            if rc in (-20, -21):
+                raise OSError(f"failed reading /proc/{pid}/stat (rc={rc})")
+            if rc == -24:
+                raise OSError(f"failed reading /proc/{pid}/cgroup (rc={rc})")
+            if rc in (-30, -31):
+                raise RuntimeError(f"observer output buffer overflow (rc={rc}, max_out={max_out})")
+            raise OSError(f"native proc observer error (rc={rc})")
+        return (
+            [int(live_buf[i]) for i in range(live_len.value)],
+            [int(esc_buf[i]) for i in range(esc_len.value)],
+            int(placement_obs.value),
+            stat_dict,
+        )
+
+
+def load_native_observer() -> _NativeObserver | None:
+    """Compile (once per source digest) and load the native C11 procfs observer."""
+    global _NATIVE_LOADED, _NATIVE_OBSERVER, _NATIVE_BUILD_ERROR, _NATIVE_BUILD_MS
+    if _NATIVE_LOADED:
+        return _NATIVE_OBSERVER
+    with _NATIVE_LOCK:
+        if _NATIVE_LOADED:
+            return _NATIVE_OBSERVER
+        _NATIVE_LOADED = True
+        if os.name != "posix" or not _NATIVE_SOURCE.is_file():
+            _NATIVE_BUILD_ERROR = "native_source_unavailable"
+            return None
+        try:
+            src_bytes = _NATIVE_SOURCE.read_bytes()
+            digest = hashlib.sha256(src_bytes).hexdigest()[:16]
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            so_path = Path(tempfile.gettempdir()) / f"frontier14_1_proc_observer_{uid}_{digest}.so"
+            if not so_path.is_file():
+                t0 = time.monotonic()
+                tmp_so = Path(tempfile.gettempdir()) / f".frontier14_1_proc_observer_{uid}_{os.getpid()}_{digest}.so"
+                try:
+                    subprocess.run(
+                        [
+                            "cc",
+                            "-std=c11",
+                            "-O3",
+                            "-shared",
+                            "-fPIC",
+                            "-Wall",
+                            "-Wextra",
+                            "-Werror",
+                            str(_NATIVE_SOURCE),
+                            "-o",
+                            str(tmp_so),
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    os.replace(tmp_so, so_path)
+                finally:
+                    if tmp_so.exists():
+                        try:
+                            tmp_so.unlink()
+                        except OSError:
+                            pass
+                _NATIVE_BUILD_MS = (time.monotonic() - t0) * 1000.0
+            else:
+                _NATIVE_BUILD_MS = 0.0
+            _NATIVE_OBSERVER = _NativeObserver(so_path)
+        except Exception as exc:
+            _NATIVE_BUILD_ERROR = f"{type(exc).__name__}:{exc}"
+            _NATIVE_OBSERVER = None
+        return _NATIVE_OBSERVER
 
 
 def _tokens(path: Path) -> set[str]:
@@ -142,39 +321,75 @@ def _read_scope(path: Path, prefix: str = "") -> dict[str, int]:
 
 
 def _read_current(path: Path) -> int:
-    text = (path / "memory.current").read_text(encoding="ascii").strip()
+    fd = os.open(str(path / "memory.current"), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        raw = os.read(fd, 64)
+    finally:
+        os.close(fd)
+    text = raw.decode("ascii").strip()
     if not text.isdecimal():
         raise ValueError(f"invalid memory.current at {path}: {text!r}")
     return int(text)
 
 
-def _proc_cgroup_path(pid: int) -> str | None:
-    text = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii")
+def _read_current_fd(fd: int, path: Path) -> int:
+    raw = os.pread(fd, 64, 0)
+    text = raw.decode("ascii").strip()
+    if not text.isdecimal():
+        raise ValueError(f"invalid memory.current at {path}: {text!r}")
+    return int(text)
+
+
+def _proc_cgroup_path(pid: int, proc_root: Path = PROC_ROOT) -> str | None:
+    fd = os.open(f"{proc_root}/{pid}/cgroup", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        raw = os.read(fd, 4096)
+    finally:
+        os.close(fd)
+    text = raw.decode("ascii")
     for line in text.splitlines():
         if line.startswith("0::"):
             return line[3:]
     raise ValueError(f"PID {pid} has no unified cgroup membership")
 
 
-def _proc_processes() -> dict[int, tuple[int, int, str]]:
+def _proc_processes(proc_root: Path = PROC_ROOT) -> dict[int, tuple[int, int, str]]:
     processes: dict[int, tuple[int, int, str]] = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal():
-            continue
-        pid = int(entry.name)
-        try:
-            stat = (entry / "stat").read_text(encoding="ascii")
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        closing = stat.rfind(")")
-        fields = stat[closing + 2 :].split() if closing >= 0 else []
-        if len(fields) < 3 or len(fields[0]) != 1:
-            raise ValueError(f"malformed /proc/{pid}/stat")
-        try:
-            processes[pid] = (int(fields[1]), int(fields[2]), fields[0])
-        except ValueError as exc:
-            raise ValueError(f"malformed parent/group PID in /proc/{pid}/stat") from exc
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    o_ro = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    proc_fd = os.open(str(proc_root), flags)
+    try:
+        with os.scandir(proc_fd) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.isdecimal():
+                    continue
+                pid = int(name)
+                try:
+                    fd = os.open(f"{name}/stat", o_ro, dir_fd=proc_fd)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                try:
+                    raw = os.read(fd, 1024)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                finally:
+                    os.close(fd)
+                closing = raw.rfind(b")")
+                fields = raw[closing + 2 :].split(None, 4) if closing >= 0 else []
+                if len(fields) < 3 or len(fields[0]) != 1:
+                    raise ValueError(f"malformed /proc/{pid}/stat")
+                try:
+                    processes[pid] = (int(fields[1]), int(fields[2]), fields[0].decode("ascii"))
+                except ValueError as exc:
+                    raise ValueError(f"malformed parent/group PID in /proc/{pid}/stat") from exc
+    finally:
+        os.close(proc_fd)
     return processes
+
+
+_DEFAULT_PROC_PROCESSES = _proc_processes
+_DEFAULT_PROC_CGROUP_PATH = _proc_cgroup_path
 
 
 def _process_group_ids(pgid: int) -> list[int]:
@@ -188,12 +403,25 @@ def _covers_cgroup(actual: str, expected: str) -> bool:
 class HierarchySampler:
     """Bounded memory.current sampler and process-group containment monitor."""
 
-    def __init__(self, root: Path, producer: Path, interval_ms: int = 25):
+    def __init__(
+        self,
+        root: Path,
+        producer: Path,
+        interval_ms: int = 25,
+        *,
+        proc_root: Path | None = None,
+        use_native: bool = True,
+        session_cache_mode: int = 1,
+    ):
         if interval_ms < 5:
             raise ValueError("memory sampling interval must be at least 5 ms")
         self.root = root
         self.producer = producer
         self.interval = interval_ms / 1000.0
+        self.proc_root = proc_root if proc_root is not None else PROC_ROOT
+        self._proc_root_bytes = os.fsencode(str(self.proc_root))
+        self._use_native = bool(use_native)
+        self._session_cache_mode = int(session_cache_mode)
         self.samples_root: list[tuple[float, int]] = []
         self.samples_producer: list[tuple[float, int]] = []
         self.overhead_ms = 0.0
@@ -214,10 +442,54 @@ class HierarchySampler:
         self.thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.producer_cgroup = "/" + str(producer.resolve().relative_to(CGROUP_ROOT.resolve())).replace("\\", "/")
+        self._producer_cgroup_bytes = self.producer_cgroup.encode("utf-8")
+        self._root_mem_fd: int | None = None
+        self._producer_mem_fd: int | None = None
+        self._native_lib: _NativeObserver | None = load_native_observer() if self._use_native else None
+        self._native_cache: ctypes.c_void_p | None = (
+            self._native_lib.cache_new() if self._native_lib is not None else None
+        )
+        self.observer_backend = "uninitialized"
+        self.observer_stats: dict[str, int] = {
+            "dir_entries_scanned": 0,
+            "stat_files_read": 0,
+            "cache_hits": 0,
+            "cgroup_files_read": 0,
+        }
+
+    def __del__(self) -> None:
+        self._release_resources()
+
+    def _release_resources(self) -> None:
+        if getattr(self, "_root_mem_fd", None) is not None:
+            try:
+                os.close(self._root_mem_fd)
+            except OSError:
+                pass
+            self._root_mem_fd = None
+        if getattr(self, "_producer_mem_fd", None) is not None:
+            try:
+                os.close(self._producer_mem_fd)
+            except OSError:
+                pass
+            self._producer_mem_fd = None
+        if getattr(self, "_native_cache", None) is not None and getattr(self, "_native_lib", None) is not None:
+            try:
+                self._native_lib.cache_free(self._native_cache)
+            except Exception:
+                pass
+            self._native_cache = None
 
     def set_process_group(self, pgid: int) -> None:
         self.pgid = pgid
         self.root_pid = pgid
+
+    def _open_memory_fds(self) -> None:
+        o_ro = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        if self._root_mem_fd is None:
+            self._root_mem_fd = os.open(str(self.root / "memory.current"), o_ro)
+        if self._producer_mem_fd is None:
+            self._producer_mem_fd = os.open(str(self.producer / "memory.current"), o_ro)
 
     def start(self) -> None:
         if self.thread is not None:
@@ -225,44 +497,98 @@ class HierarchySampler:
         if self.pgid is None or self.root_pid is None:
             raise RuntimeError("process group must be bound before sampling")
         self.observer_started = time.monotonic()
+        try:
+            self._open_memory_fds()
+        except Exception as exc:
+            with self._lock:
+                self.errors.append(f"memory_current_open:{type(exc).__name__}:{exc}")
         self._sample()
         if self.errors or self.escaped_pids:
+            self._release_resources()
             raise RuntimeError("initial process containment or cgroup sample failed")
         if self.placement_observations <= 0:
+            self._release_resources()
             raise RuntimeError("process placement was not observed before execution release")
         if not self.samples_root or not self.samples_producer:
+            self._release_resources()
             raise RuntimeError("initial cgroup memory samples unavailable")
         self.started = self.samples_root[0][0]
         self.thread = threading.Thread(target=self._loop, name="frontier14-memory-sampler", daemon=True)
         self.thread.start()
 
+    def _use_native_fast_path(self) -> bool:
+        return (
+            self._use_native
+            and self._native_lib is not None
+            and _proc_processes is _DEFAULT_PROC_PROCESSES
+            and _proc_cgroup_path is _DEFAULT_PROC_CGROUP_PATH
+        )
+
+    def _check_processes_python(self) -> None:
+        is_patched = (
+            _proc_processes is not _DEFAULT_PROC_PROCESSES
+            or _proc_cgroup_path is not _DEFAULT_PROC_CGROUP_PATH
+        )
+        self.observer_backend = "python_patched" if is_patched else "python_scandir"
+        processes = (
+            _proc_processes()
+            if _proc_processes is not _DEFAULT_PROC_PROCESSES or self.proc_root == PROC_ROOT
+            else _proc_processes(self.proc_root)
+        )
+        descendants = {self.root_pid}
+        changed = True
+        while changed:
+            changed = False
+            for pid, (ppid, _, state) in processes.items():
+                if state not in ("Z", "X") and ppid in descendants and pid not in descendants:
+                    descendants.add(pid)
+                    changed = True
+        live_pids = {
+            pid for pid, (_, group, state) in processes.items()
+            if state not in ("Z", "X") and (group == self.pgid or pid in descendants or pid in self.observed_pids)
+        }
+        self.observed_pids.update(live_pids)
+        self.observer_stats["stat_files_read"] += len(processes)
+        self.observer_stats["dir_entries_scanned"] += len(processes)
+        for pid in sorted(live_pids):
+            try:
+                actual = (
+                    _proc_cgroup_path(pid)
+                    if _proc_cgroup_path is not _DEFAULT_PROC_CGROUP_PATH or self.proc_root == PROC_ROOT
+                    else _proc_cgroup_path(pid, self.proc_root)
+                )
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            self.observer_stats["cgroup_files_read"] += 1
+            if not _covers_cgroup(actual, self.producer_cgroup):
+                self.escaped_pids.add(pid)
+            else:
+                self.placement_observations += 1
+
     def _check_processes(self) -> None:
         if self.pgid is None or self.root_pid is None:
             return
         try:
-            processes = _proc_processes()
-            descendants = {self.root_pid}
-            changed = True
-            while changed:
-                changed = False
-                for pid, (ppid, _, state) in processes.items():
-                    if state not in ("Z", "X") and ppid in descendants and pid not in descendants:
-                        descendants.add(pid)
-                        changed = True
-            live_pids = {
-                pid for pid, (_, group, state) in processes.items()
-                if state not in ("Z", "X") and (group == self.pgid or pid in descendants or pid in self.observed_pids)
-            }
-            self.observed_pids.update(live_pids)
-            for pid in sorted(live_pids):
-                try:
-                    actual = _proc_cgroup_path(pid)
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-                if not _covers_cgroup(actual, self.producer_cgroup):
-                    self.escaped_pids.add(pid)
-                else:
-                    self.placement_observations += 1
+            if self._use_native_fast_path():
+                live_pids, escaped_pids, placement_obs, stats = self._native_lib.check_containment(
+                    self._proc_root_bytes,
+                    self.root_pid,
+                    self.pgid,
+                    self._producer_cgroup_bytes,
+                    self.observed_pids,
+                    self._native_cache,
+                    self._session_cache_mode,
+                )
+                self.observer_backend = (
+                    "native_c_session_cached" if stats["session_cache_active"] else "native_c_full_scan"
+                )
+                self.observed_pids.update(live_pids)
+                self.escaped_pids.update(escaped_pids)
+                self.placement_observations += placement_obs
+                for key in ("dir_entries_scanned", "stat_files_read", "cache_hits", "cgroup_files_read"):
+                    self.observer_stats[key] += stats[key]
+            else:
+                self._check_processes_python()
         except Exception as exc:
             with self._lock:
                 self.errors.append(f"process_containment_check:{type(exc).__name__}:{exc}")
@@ -271,8 +597,12 @@ class HierarchySampler:
         sample_started = time.monotonic()
         read_started = sample_started
         try:
-            root_value = _read_current(self.root)
-            producer_value = _read_current(self.producer)
+            if self._root_mem_fd is not None and self._producer_mem_fd is not None:
+                root_value = _read_current_fd(self._root_mem_fd, self.root)
+                producer_value = _read_current_fd(self._producer_mem_fd, self.producer)
+            else:
+                root_value = _read_current(self.root)
+                producer_value = _read_current(self.producer)
             sample_timestamp = time.monotonic()
             with self._lock:
                 self.samples_root.append((sample_timestamp, root_value))
@@ -303,6 +633,7 @@ class HierarchySampler:
 
     def stop(self) -> dict[str, Any]:
         if self.thread is None:
+            self._release_resources()
             receipt = {
                 "trial_start_monotonic_s": self.started,
                 "trial_end_monotonic_s": self.ended,
@@ -319,6 +650,8 @@ class HierarchySampler:
                     "process_containment_checks": self.containment_check_overhead_ms,
                     "sampling_control_and_bookkeeping": self.sampling_control_overhead_ms,
                 },
+                "observer_backend": self.observer_backend,
+                "observer_stats": dict(self.observer_stats),
                 "observed_pids": sorted(self.observed_pids),
                 "placement_observations": self.placement_observations,
                 "escaped_pids": sorted(self.escaped_pids),
@@ -332,6 +665,7 @@ class HierarchySampler:
             with self._lock:
                 self.errors.append("memory_sampler_thread_did_not_stop")
         self._sample()
+        self._release_resources()
         with self._lock:
             root_samples = list(self.samples_root)
             producer_samples = list(self.samples_producer)
@@ -353,6 +687,8 @@ class HierarchySampler:
                 "process_containment_checks": self.containment_check_overhead_ms,
                 "sampling_control_and_bookkeeping": self.sampling_control_overhead_ms,
             },
+            "observer_backend": self.observer_backend,
+            "observer_stats": dict(self.observer_stats),
             "observed_pids": sorted(self.observed_pids),
             "placement_observations": self.placement_observations,
             "escaped_pids": sorted(self.escaped_pids),
@@ -443,6 +779,8 @@ def sampling_diagnostics(sampler_receipt: dict[str, Any], interval_ms: int = 25)
         "root_memory_residency_mib_s": None,
         "producer_memory_residency_mib_s": None,
         "overhead_components_ms": sampler_receipt.get("overhead_components_ms"),
+        "observer_backend": sampler_receipt.get("observer_backend"),
+        "observer_stats": sampler_receipt.get("observer_stats"),
         "failure_reasons": list(sampler_receipt.get("errors") or []),
         "valid": False,
     }
