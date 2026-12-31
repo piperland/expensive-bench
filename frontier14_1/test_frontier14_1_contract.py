@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+import copy
+import importlib.util
+import json
+import os
+import math
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import frontier14_1_cgroup_runner as runner
+import runtime
+
+CONTRACT_PATH = Path(__file__).parent / "benchmark-integration-contract.json"
+
+
+def make_valid_receipt():
+    return {
+        "trial_id": "primary_01_expensive_xiv_1_gnu",
+        "arm": "expensive_xiv_1_gnu",
+        "status": "completed",
+        "exit_code": 0,
+        "cleanup_verified": True,
+        "binary_binding_verified": True,
+        "retained_disk_verified": True,
+        "phase_durations_ms": {
+            "provision_to_ready_ms": 100.0,
+            "extract_ms": 50.0,
+            "compile_and_initial_test_ms": 500.0,
+            "edit_recompile_and_verify_ms": 300.0,
+            "simulated_model_idle_ms": 0.0,
+            "snapshot_create_ms": 118.4,
+            "restore_ms": 12.1,
+            "restore_to_first_cmd_ms": 100.0,
+            "followup_verify_ms": 200.0,
+            "destroy_ms": 95.5,
+        },
+        "cgroup_v2": {
+            "hierarchy_verified": True,
+            "complete_lifecycle_economics_qualified": False,
+            "scope_disclosure": "Producer hierarchy is measured; outer clone, host verification and cgroup teardown remain outside.",
+            "trial_root": {
+                "cpu_usage_usec": 1120000,
+                "cpu_user_usec": 640000,
+                "cpu_system_usec": 480000,
+                "memory_peak_bytes": 540000000,
+                "memory_residency_mib_s": 1420.5,
+                "memory_sample_coverage_ratio": 0.985,
+                "memory_sampling_overhead_ms": 14.2,
+                "io_read_bytes": 18000000,
+                "io_write_bytes": 460000000,
+                "wall_duration_ms": 3650.0,
+            },
+            "nested_producer": {
+                "producer_cpu_usage_usec": 1065000,
+                "producer_cpu_user_usec": 610000,
+                "producer_cpu_system_usec": 455000,
+                "producer_memory_peak_bytes": 532000000,
+                "producer_memory_residency_mib_s": 1390.0,
+                "producer_io_read_bytes": 16000000,
+                "producer_io_write_bytes": 458000000,
+                "producer_pid_placement_verified": True,
+                "producer_escaped_pids": 0,
+            },
+        },
+    }
+
+
+class Frontier141ContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.contract = json.loads(CONTRACT_PATH.read_text())
+
+    def test_01_campaign_contract_invariants(self):
+        self.assertEqual(runner.validate_campaign_contract(self.contract), [])
+        self.assertEqual(
+            self.contract["benchmark_repo"]["starting_parent_commit"],
+            "fa86ef064b1a363b24f320ef0145aaede8a02d26",
+        )
+        self.assertEqual(
+            self.contract["preserved_identities"]["firecracker_version"],
+            "v1.18.0",
+        )
+        self.assertEqual(
+            self.contract["preserved_identities"]["frontier_xiii_1_gnu_coding_agent_eval_sha256"],
+            "e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6",
+        )
+
+    def test_02_valid_trial_receipt_qualifies(self):
+        res = runner.validate_trial_receipt(make_valid_receipt(), self.contract)
+        self.assertTrue(res.qualified, res.errors)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertEqual(
+            res.summary["complete_lifecycle_economics"],
+            "NOT_QUALIFIED_OUTER_SCOPES_UNMEASURED",
+        )
+
+    def test_03_missing_cgroup_never_qualifies(self):
+        r = make_valid_receipt()
+        del r["cgroup_v2"]
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.qualified)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertIn("cgroup_v2_missing", res.errors)
+
+    def test_04_missing_nested_metric_never_qualifies(self):
+        r = make_valid_receipt()
+        del r["cgroup_v2"]["nested_producer"]["producer_cpu_usage_usec"]
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertIn("invalid_producer_metric:producer_cpu_usage_usec", res.errors)
+
+    def test_05_non_finite_and_negative_values_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), -1.0, None, True, "123"):
+            r = make_valid_receipt()
+            r["cgroup_v2"]["trial_root"]["memory_residency_mib_s"] = bad
+            res = runner.validate_trial_receipt(r, self.contract)
+            self.assertFalse(res.complete_economics_qualified, f"bad={bad}")
+
+    def test_06_escaped_producer_pid_rejected(self):
+        r = make_valid_receipt()
+        r["cgroup_v2"]["nested_producer"]["producer_escaped_pids"] = 1
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertTrue(any("producer_escaped_pids" in e for e in res.errors))
+
+    def test_07_unverified_pid_placement_rejected(self):
+        r = make_valid_receipt()
+        r["cgroup_v2"]["nested_producer"]["producer_pid_placement_verified"] = False
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertIn("producer_pid_placement_not_verified", res.errors)
+
+    def test_08_producer_cpu_exceeding_trial_root_rejected(self):
+        r = make_valid_receipt()
+        del r["cgroup_v2"]["complete_lifecycle_economics_qualified"]
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.qualified)
+        self.assertIn("complete_lifecycle_economics_must_remain_unqualified", res.errors)
+
+        r = make_valid_receipt()
+        r["cgroup_v2"]["nested_producer"]["producer_cpu_usage_usec"] = 1200000
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertIn("producer_cpu_exceeds_trial_root_cpu", res.errors)
+
+    def test_09_phase_sum_exceeding_wall_rejected(self):
+        r = make_valid_receipt()
+        r["phase_durations_ms"]["edit_recompile_and_verify_ms"] = 5000.0
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.complete_economics_qualified)
+        self.assertIn("phase_sum_exceeds_wall_duration", res.errors)
+
+    def test_10_low_coverage_or_high_sampling_overhead_rejected(self):
+        r1 = make_valid_receipt()
+        r1["cgroup_v2"]["trial_root"]["memory_sample_coverage_ratio"] = 0.72
+        self.assertFalse(runner.validate_trial_receipt(r1, self.contract).complete_economics_qualified)
+
+        r2 = make_valid_receipt()
+        r2["cgroup_v2"]["trial_root"]["memory_sampling_overhead_ms"] = 400.0
+        self.assertFalse(runner.validate_trial_receipt(r2, self.contract).complete_economics_qualified)
+
+    def test_11_non_terminal_or_failed_cleanup_rejected(self):
+        r = make_valid_receipt()
+        r["status"] = "timeout"
+        r["cleanup_verified"] = False
+        res = runner.validate_trial_receipt(r, self.contract)
+        self.assertFalse(res.qualified)
+        self.assertIn("non_terminal_status:timeout", res.errors)
+        self.assertIn("cleanup_not_verified", res.errors)
+
+    def test_12_cgroup_stat_parsers_and_residency_integrator(self):
+        cpu = runtime.parse_cpu_stat("usage_usec 1000000\nuser_usec 600000\nsystem_usec 400000\n")
+        self.assertEqual(cpu["usage_usec"], 1000000)
+        rbytes, wbytes = runtime.parse_io_stat("8:0 rbytes=1024 wbytes=4096 rios=1 wios=2\n259:0 rbytes=512 wbytes=512\n")
+        self.assertEqual((rbytes, wbytes), (1536, 4608))
+        with self.assertRaises(ValueError):
+            runtime.parse_io_stat("8:0 rios=1 wios=2\n")
+        with self.assertRaises(ValueError):
+            runtime.parse_io_stat("8:0 rbytes=1 rios=1\n")
+        mib = 1024 * 1024
+        residency, cov = runtime.integrate_residency(
+            [(0.0, 100 * mib), (1.0, 200 * mib), (2.0, 200 * mib)],
+            start=0.0,
+            end=2.0,
+            max_gap_s=1.1,
+        )
+        self.assertAlmostEqual(residency, 350.0, places=6)
+        self.assertAlmostEqual(cov, 1.0, places=6)
+        _, gap_cov = runtime.integrate_residency(
+            [(0.0, 100 * mib), (0.5, 100 * mib), (2.0, 200 * mib)],
+            start=0.0,
+            end=2.0,
+            max_gap_s=0.6,
+        )
+        self.assertLess(gap_cov, 0.90)
+
+    def test_13_binary_binding_and_retained_disk_verification(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "coding_agent_eval"
+            bin_path.write_bytes(b"fake-elf-payload")
+            good_sha = runner.sha256_file(bin_path)
+            self.assertTrue(runner.verify_binary_binding(bin_path, good_sha)["ok"])
+            self.assertFalse(runner.verify_binary_binding(bin_path, "0" * 64)["ok"])
+
+            disk_path = Path(td) / "retained.ext4"
+            disk_path.write_bytes(b"\x00" * 70000 + b"EXPENSIVE_DISK_COMMIT_OK" + b"\x00" * 5000)
+            disk_sha = runner.sha256_file(disk_path)
+            ok = runner.verify_retained_disk_artifact(disk_path, disk_sha, b"EXPENSIVE_DISK_COMMIT_OK")
+            self.assertTrue(ok["ok"])
+            self.assertEqual(ok["bytes_scanned"], disk_path.stat().st_size)
+            bad = runner.verify_retained_disk_artifact(disk_path, disk_sha, b"MISSING_MARKER")
+            self.assertFalse(bad["ok"])
+
+    def test_14_hierarchical_runtime_fail_closed_and_cli_reconciliation(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for path in (root, producer):
+                (path / "memory.current").write_text("4096\n", encoding="ascii")
+                (path / "memory.peak").write_text("8192\n", encoding="ascii")
+                (path / "cpu.stat").write_text(
+                    "usage_usec 100\nuser_usec 60\nsystem_usec 40\n", encoding="ascii"
+                )
+                (path / "io.stat").write_text("8:0 rbytes=10 wbytes=20\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base), patch.object(
+                runtime, "_proc_processes", return_value={101: (100, 101, "S")}
+            ), patch.object(runtime, "_proc_cgroup_path", return_value="/trial/producer"):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=20)
+                sampler.set_process_group(101)
+                sampler.start()
+                time.sleep(0.2)
+                receipt = sampler.stop()
+                accounting = runtime.collect_hierarchical_accounting(
+                    root, producer, receipt,
+                    (receipt["trial_end_monotonic_s"] - receipt["trial_start_monotonic_s"]) * 1000,
+                    interval_ms=20,
+                )
+            self.assertTrue(accounting["hierarchy_verified"])
+            self.assertFalse(accounting["complete_lifecycle_economics_qualified"])
+            self.assertGreaterEqual(accounting["trial_root"]["memory_sample_coverage_ratio"], 0.90)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "trial"
+            producer = root / "producer"
+            producer.mkdir(parents=True)
+            for path in (root, producer):
+                (path / "memory.current").write_text("4096\n", encoding="ascii")
+            with patch.object(runtime, "CGROUP_ROOT", base), patch.object(
+                runtime, "_proc_processes", return_value={101: (100, 101, "S")}
+            ), patch.object(runtime, "_proc_cgroup_path", return_value="/outside"):
+                sampler = runtime.HierarchySampler(root, producer, interval_ms=5)
+                sampler.set_process_group(101)
+                with self.assertRaises(RuntimeError):
+                    sampler.start()
+                self.assertIn(101, sampler.escaped_pids)
+
+        with self.assertRaises(ValueError):
+            runtime.integrate_residency(
+                [(0.0, 1), (0.1, 1), (0.05, 1)], 0.0, 0.05, 0.02
+            )
+        rec = self.contract["cli_test_reconciliation"]
+        self.assertEqual(rec["frontier_xiv_reported"], 14)
+        self.assertEqual(rec["frontier_xiv_1_actual_without_skip"], 17)
+        self.assertEqual(len(rec["three_previously_skipped_non_kvm_cli_tests"]), 3)
+        repo_root = Path(__file__).resolve().parents[1]
+        runner_path = repo_root / "frontier13-calc-repo" / "runner.py"
+        sys.path.insert(0, str(runner_path.parent))
+        if os.name == "posix":
+            spec = importlib.util.spec_from_file_location("frontier13_runner_test", runner_path)
+            self.assertIsNotNone(spec)
+            self.assertIsNotNone(spec.loader)
+            production_runner = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(production_runner)
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                trial_root = base / "trial"
+                producer = trial_root / "producer"
+                producer.mkdir(parents=True)
+                (producer / "cgroup.procs").write_text("", encoding="ascii")
+                for path in (trial_root, producer):
+                    (path / "memory.current").write_text("4096\n", encoding="ascii")
+                    (path / "memory.peak").write_text("8192\n", encoding="ascii")
+                    (path / "cpu.stat").write_text(
+                        "usage_usec 100\nuser_usec 60\nsystem_usec 40\n", encoding="ascii"
+                    )
+                    (path / "io.stat").write_text("8:0 rbytes=10 wbytes=20\n", encoding="ascii")
+                with patch.object(runtime, "CGROUP_ROOT", base), patch.object(
+                    runtime, "_proc_cgroup_path", return_value="/trial/producer"
+                ), patch.object(
+                    production_runner,
+                    "_place_pid_in_cgroup",
+                    return_value={"placed": True, "method": "controlled_test_double", "placement_elapsed_ms": 0.1},
+                ):
+                    sampler = runtime.HierarchySampler(trial_root, producer, interval_ms=20)
+                    result = production_runner._run_in_cgroup(
+                        [sys.executable, "-c", "import time; time.sleep(0.15); print('runner-path-ok')"],
+                        os.environ.copy(), producer, 3, hierarchy_sampler=sampler,
+                    )
+                    rc, timed_out, stdout, stderr, _, cleanup, placement = result
+                    self.assertEqual(rc, 0, stderr)
+                    self.assertFalse(timed_out)
+                    self.assertIn("runner-path-ok", stdout)
+                    self.assertTrue(placement["placed"])
+                    self.assertTrue(cleanup["cleanup_confirmed"])
+                    integrated = runtime.collect_hierarchical_accounting(
+                        trial_root, producer, cleanup["hierarchical_sampler_receipt"],
+                        (cleanup["hierarchical_sampler_receipt"]["trial_end_monotonic_s"]
+                         - cleanup["hierarchical_sampler_receipt"]["trial_start_monotonic_s"]) * 1000,
+                        interval_ms=20,
+                    )
+                    self.assertTrue(integrated["hierarchy_verified"])
+                    producer_counters = production_runner.read_cgroup_v2_counters(
+                        producer,
+                        {"verified": True, "child_controllers": ["cpu", "memory", "io"]},
+                    )
+                    self.assertTrue(producer_counters["accounting_complete"], producer_counters)
+
+        command = [
+            sys.executable,
+            str(repo_root / "frontier13-calc-repo" / "runner.py"),
+            "--inputs", str(repo_root / "missing-inputs"),
+            "--assets", str(repo_root / "missing-assets"),
+            "--fixture-evidence", str(repo_root / "missing-fixture"),
+            "--out", str(repo_root / "unused-output"),
+            "--three-arm", "--qualification-stage", "stage1", "--pairs", "1", "--competitive",
+            "--original-expensive-bin", str(repo_root / "missing-original"),
+            "--optimized-expensive-bin", str(repo_root / "missing-optimized"),
+            "--expensive-retain-work-disk",
+        ]
+        cli = subprocess.run(command, cwd=repo_root, text=True, capture_output=True, check=False)
+        self.assertNotEqual(cli.returncode, 0)
+        self.assertIn("require --frontier-xiv1-cgroup", cli.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

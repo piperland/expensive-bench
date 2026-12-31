@@ -42,7 +42,8 @@ from typing import Any, Callable
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 F7_DIR = REPO_ROOT / "frontier7-c9398b3f"
-for p in (SCRIPT_DIR, F7_DIR):
+F14_DIR = REPO_ROOT / "frontier14_1"
+for p in (SCRIPT_DIR, F7_DIR, F14_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
@@ -58,6 +59,18 @@ from validator import (  # noqa: E402
     STEP_TO_PHASE_FIELD,
     validate_bundle,
 )
+from runtime import (  # noqa: E402
+    HierarchySampler,
+    cleanup_hierarchy,
+    collect_hierarchical_accounting,
+    prepare_trial_hierarchy,
+)
+from frontier14_1_cgroup_runner import (  # noqa: E402
+    validate_trial_receipt as validate_xiv1_trial_receipt,
+)
+
+XIV1_CONTRACT = json.loads((F14_DIR / "benchmark-integration-contract.json").read_text(encoding="utf-8"))
+
 from three_arm_contract import (  # noqa: E402
     ARMS as THREE_ARM_NAMES,
     ARM_IDENTITIES as THREE_ARM_IDENTITIES,
@@ -811,6 +824,51 @@ def _update_checkpoint(
     atomic_write_json(output_dir / "bundle.json", bundle)
     if bundle.get("schema_version") == THREE_ARM_SCHEMA_VERSION:
         report = validate_three_arm_bundle(bundle)
+        if bundle.get("frontier_xiv1_accounting_required") is True:
+            xiv_errors: list[str] = []
+            trials = bundle.get("trials") if isinstance(bundle.get("trials"), list) else []
+            for trial in trials:
+                if not isinstance(trial, dict) or trial.get("status") != "COMPLETED":
+                    continue
+                if not isinstance(trial.get("cgroup_v2"), dict):
+                    xiv_errors.append(f"{trial.get('trial_id')}: missing Frontier XIV.1 hierarchical cgroup evidence")
+                    continue
+                if trial.get("phase_durations_ms") is None:
+                    xiv_errors.append(f"{trial.get('trial_id')}: missing Frontier XIV.1 phase timing evidence")
+                    continue
+                verification = trial.get("verification") if isinstance(trial.get("verification"), dict) else {}
+                binding = trial.get("executable_binding") if isinstance(trial.get("executable_binding"), dict) else {}
+                receipt = {
+                    "trial_id": trial.get("trial_id"),
+                    "arm": trial.get("engine"),
+                    "status": "completed",
+                    "exit_code": trial.get("exit_code"),
+                    "cleanup_verified": (trial.get("cleanup") or {}).get("cleanup_confirmed") is True,
+                    "binary_binding_verified": bool(binding.get("binary_sha256")) and binding.get("binary_sha256") == (binding.get("identity") or {}).get("binary_sha256"),
+                    "retained_disk_verified": (verification.get("host_disk_persistence_verification") or {}).get("runner_post_trial_debugfs_verified") is True,
+                    "phase_durations_ms": trial.get("phase_durations_ms"),
+                    "cgroup_v2": trial.get("cgroup_v2"),
+                }
+                validation = validate_xiv1_trial_receipt(receipt, XIV1_CONTRACT)
+                trial["frontier_xiv1_validation"] = {
+                    "qualified": validation.qualified,
+                    "complete_economics_qualified": validation.complete_economics_qualified,
+                    "errors": validation.errors,
+                    "summary": validation.summary,
+                }
+                xiv_errors.extend(f"{trial.get('trial_id')}: {error}" for error in validation.errors)
+                if validation.complete_economics_qualified:
+                    xiv_errors.append(f"{trial.get('trial_id')}: complete lifecycle economics must remain unqualified")
+            report["frontier_xiv1"] = {
+                "valid": not xiv_errors,
+                "complete_lifecycle_economics_qualified": False,
+                "errors": xiv_errors,
+            }
+            if xiv_errors:
+                report["valid"] = False
+                report["verdict"] = "REJECTED"
+                report.setdefault("errors", []).extend(xiv_errors)
+            atomic_write_json(output_dir / "bundle.json", bundle)
     else:
         report = validate_bundle(bundle, competitive=competitive, stage1_qualification=stage1_qualification)
     atomic_write_json(output_dir / "summary.json", report)
@@ -1253,6 +1311,7 @@ def _run_in_cgroup(
     placement_timeout_s: float = DEFAULT_PLACEMENT_TIMEOUT_S,
     diagnostic_memory_stat_interval_ms: int | None = None,
     diagnostic_samples_out: list[dict[str, Any]] | None = None,
+    hierarchy_sampler: HierarchySampler | None = None,
 ) -> tuple[int | None, bool, str, str, float, dict[str, Any], dict[str, Any]]:
     """Run cmd as the same unprivileged runner identity inside child_cgroup via sync-pipe gate.
 
@@ -1337,8 +1396,33 @@ def _run_in_cgroup(
             stdout, stderr = proc.communicate(timeout=1.0)
         except subprocess.TimeoutExpired:
             stdout, stderr = "", ""
+        if hierarchy_sampler is not None:
+            try:
+                cleanup["hierarchical_sampler_receipt"] = hierarchy_sampler.stop()
+            except Exception as exc:
+                cleanup["hierarchical_sampler_receipt"] = {"errors": [f"sampler_not_started:{type(exc).__name__}:{exc}"]}
         wall_ms = (time.monotonic() - t0) * 1000.0
         return None, False, stdout, stderr, wall_ms, cleanup, placement
+
+    if hierarchy_sampler is not None:
+        try:
+            hierarchy_sampler.set_process_group(proc.pid)
+            hierarchy_sampler.start()
+        except Exception as exc:
+            try:
+                os.close(gate_w)
+            except OSError:
+                pass
+            cleanup = _terminate_trial_group(proc, child_cgroup, grace_s=cleanup_grace_s)
+            try:
+                stdout, stderr = proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            cleanup["hierarchical_sampler_error"] = f"{type(exc).__name__}: {exc}"
+            cleanup["hierarchical_sampler_receipt"] = {"errors": [cleanup["hierarchical_sampler_error"]]}
+            placement["placed"] = False
+            placement["error_detail"] = cleanup["hierarchical_sampler_error"]
+            return None, False, stdout, stderr, (time.monotonic() - t0) * 1000.0, cleanup, placement
 
     # Release child to exec trial command inside confirmed cgroup
     try:
@@ -1397,6 +1481,11 @@ def _run_in_cgroup(
                 "cgroup_read_error": None,
                 "cleanup_elapsed_ms": round((time.monotonic() - t_clean) * 1000.0, 3),
             }
+        if hierarchy_sampler is not None:
+            try:
+                cleanup["hierarchical_sampler_receipt"] = hierarchy_sampler.stop()
+            except Exception as exc:
+                cleanup["hierarchical_sampler_receipt"] = {"errors": [f"sampler_stop:{type(exc).__name__}:{exc}"]}
         return proc.returncode, False, stdout, stderr, wall_ms, cleanup, placement
     except subprocess.TimeoutExpired as exc:
         if stop_sampler is not None:
@@ -1410,6 +1499,11 @@ def _run_in_cgroup(
             stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         wall_ms = (time.monotonic() - t0) * 1000.0
+        if hierarchy_sampler is not None:
+            try:
+                cleanup["hierarchical_sampler_receipt"] = hierarchy_sampler.stop()
+            except Exception as sampler_exc:
+                cleanup["hierarchical_sampler_receipt"] = {"errors": [f"sampler_stop:{type(sampler_exc).__name__}:{sampler_exc}"]}
         return None, True, stdout, stderr, wall_ms, cleanup, placement
 
 
@@ -1605,6 +1699,7 @@ def run_session(
     three_arm_mode: bool = False,
     qualification_stage: str | None = None,
     schedule_override: list[dict[str, Any]] | None = None,
+    frontier_xiv1_cgroup: bool = False,
     arm_executables: dict[str, Path] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute or checkpoint a Frontier XIII.1 stage session.
@@ -1613,6 +1708,10 @@ def run_session(
     then checkpoints atomically after every trial.
     """
     strict_mode = bool(competitive or stage1_qualification or three_arm_mode)
+    if three_arm_mode and not frontier_xiv1_cgroup and trial_executor is None:
+        raise ValueError("three-arm Frontier XIV.1 production sessions require hierarchical cgroup accounting")
+    if frontier_xiv1_cgroup and not three_arm_mode:
+        raise ValueError("Frontier XIV.1 hierarchical accounting requires --three-arm")
     if competitive and stage1_qualification:
         raise ValueError("cannot combine --competitive with --stage1-qualification")
     if strict_mode and diagnostic_mode and not three_arm_mode:
@@ -1664,6 +1763,7 @@ def run_session(
 
     bundle: dict[str, Any] = {
         "schema_version": schema_version,
+        "frontier_xiv1_accounting_required": bool(frontier_xiv1_cgroup),
         "qualification_stage": qualification_stage,
         "schedule": schedule,
         "three_arm_mode": three_arm_mode,
@@ -1856,8 +1956,36 @@ def run_session(
                     _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
                     break
 
-            cg_ver = prepare_trial_cgroup(cgroup_parent, tid)
-            child_dir = Path(cg_ver["child_path"])
+            hierarchy_root: Path | None = None
+            if frontier_xiv1_cgroup:
+                try:
+                    hierarchy = prepare_trial_hierarchy(cgroup_parent, tid)
+                    hierarchy_root = Path(hierarchy["trial_root_path"])
+                    child_dir = Path(hierarchy["producer_path"])
+                    cg_ver = {
+                        **hierarchy,
+                        "verified": bool(hierarchy["hierarchy_verified"]),
+                        "parent_verified": True,
+                        "child_verified": bool(hierarchy["hierarchy_verified"]),
+                        "child_controllers": hierarchy["producer_controllers"],
+                        "child_path": str(child_dir),
+                        "missing_controllers": [],
+                    }
+                except Exception as exc:
+                    hierarchy_root = cgroup_parent / tid
+                    child_dir = hierarchy_root / "producer"
+                    cg_ver = {
+                        "verified": False,
+                        "parent_verified": False,
+                        "child_verified": False,
+                        "child_controllers": [],
+                        "child_path": str(child_dir),
+                        "missing_controllers": [f"hierarchy_creation_failed:{type(exc).__name__}:{exc}"],
+                        "error_detail": f"{type(exc).__name__}: {exc}",
+                    }
+            else:
+                cg_ver = prepare_trial_cgroup(cgroup_parent, tid)
+                child_dir = Path(cg_ver["child_path"])
             if strict_mode and not cg_ver["verified"]:
                 trial_record = map_raw_producer_to_trial(
                     item,
@@ -1944,6 +2072,10 @@ def run_session(
                         ]
 
                     diag_samples: list[dict[str, Any]] | None = [] if (diagnostic_mode and diagnostic_memory_stat_interval_ms is not None) else None
+                    hierarchy_sampler = (
+                        HierarchySampler(hierarchy_root, child_dir, interval_ms=25)
+                        if frontier_xiv1_cgroup and hierarchy_root is not None else None
+                    )
                     try:
                         rc, timed_out, stdout, stderr, wall_ms, cleanup_info, placement_info = _run_in_cgroup(
                             cmd,
@@ -1952,6 +2084,7 @@ def run_session(
                             trial_timeout_s,
                             diagnostic_memory_stat_interval_ms=diagnostic_memory_stat_interval_ms if diagnostic_mode else None,
                             diagnostic_samples_out=diag_samples,
+                            hierarchy_sampler=hierarchy_sampler,
                         )
                     except Exception as exc:
                         err_no, err_name = _errno_info(exc)
@@ -1976,10 +2109,40 @@ def run_session(
                             "proc_cgroup_match": False,
                         }
                     cg_counters = read_cgroup_v2_counters(child_dir, cg_ver)
-                    try:
-                        child_dir.rmdir()
-                    except OSError:
-                        pass
+                    xiv1_accounting: dict[str, Any] | None = None
+                    xiv1_sampler_receipt = cleanup_info.get("hierarchical_sampler_receipt")
+                    if frontier_xiv1_cgroup:
+                        if hierarchy_root is None or not isinstance(xiv1_sampler_receipt, dict):
+                            cleanup_info["cleanup_confirmed"] = False
+                            cleanup_info["hierarchical_accounting_error"] = "hierarchical sampler or trial-root cgroup missing"
+                        else:
+                            try:
+                                measured_wall_ms = (
+                                    float(xiv1_sampler_receipt["trial_end_monotonic_s"])
+                                    - float(xiv1_sampler_receipt["trial_start_monotonic_s"])
+                                ) * 1000.0
+                                xiv1_accounting = collect_hierarchical_accounting(
+                                    hierarchy_root, child_dir, xiv1_sampler_receipt,
+                                    measured_wall_ms,
+                                    interval_ms=25,
+                                )
+                            except Exception as exc:
+                                cleanup_info["cleanup_confirmed"] = False
+                                cleanup_info["hierarchical_accounting_error"] = f"{type(exc).__name__}: {exc}"
+                        hierarchy_cleanup = cleanup_hierarchy(hierarchy_root, child_dir) if hierarchy_root is not None else {
+                            "producer_removed": False, "trial_root_removed": False,
+                            "errors": ["trial root unavailable"],
+                        }
+                        cleanup_info["hierarchy_cleanup"] = hierarchy_cleanup
+                        if (not hierarchy_cleanup.get("producer_removed")
+                                or not hierarchy_cleanup.get("trial_root_removed")
+                                or hierarchy_cleanup.get("errors")):
+                            cleanup_info["cleanup_confirmed"] = False
+                    else:
+                        try:
+                            child_dir.rmdir()
+                        except OSError:
+                            pass
 
                     raw_payload: dict[str, Any] | None = None
                     if is_expensive_arm:
@@ -2012,6 +2175,8 @@ def run_session(
                             "cleanup": cleanup_info,
                             "placement": placement_info,
                             "raw_producer_json": raw_payload,
+                            "frontier_xiv1_cgroup_v2": xiv1_accounting,
+                            "frontier_xiv1_sampler_receipt": xiv1_sampler_receipt,
                             "stdout": stdout,
                             "stderr": stderr,
                         },
@@ -2127,6 +2292,39 @@ def run_session(
                         lifecycle_accounting=lifecycle_acct,
                         end_to_end_trial_wall_ms=end_to_end_trial_wall_ms,
                     )
+                    if frontier_xiv1_cgroup:
+                        trial_record["cgroup_v2"] = xiv1_accounting
+                        trial_record["frontier_xiv1_sampler_receipt"] = xiv1_sampler_receipt
+                        trial_record["phase_durations_ms"] = {
+                            field: raw_payload.get(field)
+                            for field in REQUIRED_TIMING_PHASES
+                        } if isinstance(raw_payload, dict) else None
+                        if xiv1_accounting is not None:
+                            root_metrics = xiv1_accounting["trial_root"]
+                            producer_metrics = xiv1_accounting["nested_producer"]
+                            trial_record["frontier_xiv1_metrics"] = {
+                                "xiv1_trial_root_cpu_ms": root_metrics["cpu_usage_usec"] / 1000.0,
+                                "xiv1_producer_cpu_ms": producer_metrics["producer_cpu_usage_usec"] / 1000.0,
+                                "xiv1_trial_root_memory_peak_bytes": root_metrics["memory_peak_bytes"],
+                                "xiv1_producer_memory_peak_bytes": producer_metrics["producer_memory_peak_bytes"],
+                                "xiv1_trial_root_memory_residency_mib_s": root_metrics["memory_residency_mib_s"],
+                                "xiv1_producer_memory_residency_mib_s": producer_metrics["producer_memory_residency_mib_s"],
+                                "xiv1_trial_root_io_read_bytes": root_metrics["io_read_bytes"],
+                                "xiv1_trial_root_io_write_bytes": root_metrics["io_write_bytes"],
+                                "xiv1_producer_io_read_bytes": producer_metrics["producer_io_read_bytes"],
+                                "xiv1_producer_io_write_bytes": producer_metrics["producer_io_write_bytes"],
+                                "xiv1_memory_sample_coverage_ratio": root_metrics["memory_sample_coverage_ratio"],
+                                "xiv1_memory_sampling_overhead_ms": root_metrics["memory_sampling_overhead_ms"],
+                            }
+                            lifecycle = trial_record.get("lifecycle_accounting") or {}
+                            producer_scope = lifecycle.get("producer_subprocess_tree")
+                            if isinstance(producer_scope, dict):
+                                producer_scope.update({
+                                    "memory_residency_byte_seconds": producer_metrics["producer_memory_residency_mib_s"] * 1024 * 1024,
+                                    "memory_residency_status": "MEASURED_CGROUP_V2_MEMORY_CURRENT_TRAPEZOID",
+                                    "memory_sample_coverage_ratio": root_metrics["memory_sample_coverage_ratio"],
+                                    "memory_sampling_overhead_ms": root_metrics["memory_sampling_overhead_ms"],
+                                })
                     trial_record["cleanup"] = cleanup_info
                     trial_record["placement"] = placement_info
                     if is_expensive_arm:
@@ -2191,6 +2389,32 @@ def run_session(
                     else:
                         trial_record["trial_execution_state"] = "EXECUTED"
 
+        if frontier_xiv1_cgroup and trial_record.get("status") == "COMPLETED":
+            verification = trial_record.get("verification") if isinstance(trial_record.get("verification"), dict) else {}
+            binding = trial_record.get("executable_binding") if isinstance(trial_record.get("executable_binding"), dict) else {}
+            xiv_receipt = {
+                "trial_id": trial_record.get("trial_id"),
+                "arm": trial_record.get("engine"),
+                "status": "completed",
+                "exit_code": trial_record.get("exit_code"),
+                "cleanup_verified": (trial_record.get("cleanup") or {}).get("cleanup_confirmed") is True,
+                "binary_binding_verified": bool(binding.get("binary_sha256")) and binding.get("binary_sha256") == (binding.get("identity") or {}).get("binary_sha256"),
+                "retained_disk_verified": (verification.get("host_disk_persistence_verification") or {}).get("runner_post_trial_debugfs_verified") is True,
+                "phase_durations_ms": trial_record.get("phase_durations_ms"),
+                "cgroup_v2": trial_record.get("cgroup_v2"),
+            }
+            xiv_validation = validate_xiv1_trial_receipt(xiv_receipt, XIV1_CONTRACT)
+            trial_record["frontier_xiv1_validation"] = {
+                "qualified": xiv_validation.qualified,
+                "complete_economics_qualified": xiv_validation.complete_economics_qualified,
+                "errors": xiv_validation.errors,
+                "summary": xiv_validation.summary,
+            }
+            if not xiv_validation.qualified:
+                trial_record["status"] = "INCOMPLETE_HOLD"
+                trial_record["failure_reason"] = "FRONTIER_XIV1_VALIDATION_FAILED: " + "; ".join(xiv_validation.errors)
+                stopped_early_status = "INCOMPLETE_HOLD"
+
         bundle["trials"][idx] = trial_record
         _update_checkpoint(output_dir, bundle, competitive=competitive, stage1_qualification=stage1_qualification)
         if stopped_early_status == "INCOMPLETE_HOLD":
@@ -2253,7 +2477,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Required cgroup v2 memory.stat sampling interval for the diagnostic stage (>= 10 ms); forbidden otherwise.",
     )
-    parser.add_argument("--three-arm", action="store_true", help="Use the Frontier XIII.1 versioned A/B/C stage contract.")
+    parser.add_argument("--three-arm", action="store_true", help="Use the versioned A/B/C stage contract.")
+    parser.add_argument("--frontier-xiv1-cgroup", action="store_true", help="Require hierarchical trial-root/producer cgroup accounting and memory residency sampling.")
     parser.add_argument("--qualification-stage", choices=("stage1", "primary", "diagnostic"), default=None)
     parser.add_argument("--original-expensive-bin", type=Path, default=None)
     parser.add_argument("--optimized-expensive-bin", type=Path, default=None)
@@ -2288,6 +2513,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.competitive and args.pairs != DEFAULT_PAIRS and not args.three_arm:
         raise ValueError(f"--competitive requires --pairs {DEFAULT_PAIRS}, got --pairs {args.pairs}")
     if args.three_arm:
+        if not args.frontier_xiv1_cgroup:
+            raise ValueError("Frontier XIV.1 three-arm runs require --frontier-xiv1-cgroup")
         stage_triplets = {"stage1": 1, "primary": 18, "diagnostic": 3}
         if args.qualification_stage not in stage_triplets:
             raise ValueError("--three-arm requires --qualification-stage")
@@ -2314,7 +2541,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Stage 1 and primary cannot enable diagnostic memory sampling")
         if not args.expensive_retain_work_disk:
             raise ValueError("three-arm mode requires independent retained-disk persistence verification")
-    elif (args.qualification_stage or args.original_expensive_bin or args.optimized_expensive_bin
+    elif (args.frontier_xiv1_cgroup or args.qualification_stage or args.original_expensive_bin or args.optimized_expensive_bin
           or args.diagnostic_baseline_bin):
         raise ValueError("three-arm arguments require --three-arm")
 
@@ -2473,6 +2700,7 @@ def main(argv: list[str] | None = None) -> int:
         qualification_stage=args.qualification_stage,
         schedule_override=schedule_override,
         arm_executables=arm_executables,
+        frontier_xiv1_cgroup=args.frontier_xiv1_cgroup,
     )
     if bundle.get("session_status") in ("INCOMPLETE_HOLD", "DEADLINE_RESERVE_STOP"):
         return 2

@@ -103,6 +103,7 @@ jobs:
 
           python3 frontier13-calc-repo/test_frontier13.py 2>&1 | tee frontier13-evidence/preflight/current-xiii-tests.log
           python3 frontier13-calc-repo/test_orchestration.py 2>&1 | tee frontier13-evidence/preflight/orchestration-tests.log
+          python3 frontier14_1/test_frontier14_1_contract.py 2>&1 | tee frontier13-evidence/preflight/frontier-xiv1-contract-tests.log
 
       - name: Configure delegated cgroup v2 subtree
         id: cgroup
@@ -115,6 +116,9 @@ jobs:
           echo '+cpu +memory +io' | sudo tee "$PARENT/cgroup.subtree_control" >/dev/null
           sudo chown "$(id -u):$(id -g)" "$PARENT" "$PARENT/cgroup.subtree_control" "$PARENT/cgroup.procs" "$PARENT/cgroup.controllers"
           printf 'controllers=%s\nsubtree_control=%s\n' "$(cat "$PARENT/cgroup.controllers")" "$(cat "$PARENT/cgroup.subtree_control")" | tee frontier13-evidence/preflight/cgroup.txt
+          python3 frontier14_1/cgroup_preflight.py --parent "$PARENT" \
+            --output frontier13-evidence/preflight/frontier-xiv1-cgroup-runtime.json \
+            | tee frontier13-evidence/preflight/frontier-xiv1-cgroup-runtime.log
 
       - name: Fetch pinned workload, Firecracker, binaries, and qualification archives
         id: artifacts
@@ -375,7 +379,7 @@ jobs:
           set -euo pipefail
           python3 frontier13-calc-repo/runner.py --inputs inputs --assets assets \
             --fixture-evidence frontier13-evidence/fixture --out frontier13-evidence/stage1 \
-            --three-arm --qualification-stage stage1 --pairs 1 --competitive \
+            --three-arm --frontier-xiv1-cgroup --qualification-stage stage1 --pairs 1 --competitive \
             --original-expensive-bin inputs/original/coding_agent_eval \
             --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
             --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
@@ -389,7 +393,7 @@ jobs:
           set -euo pipefail
           python3 frontier13-calc-repo/runner.py --inputs inputs --assets assets \
             --fixture-evidence frontier13-evidence/fixture --out frontier13-evidence/stage2-primary \
-            --three-arm --qualification-stage primary --pairs 18 --competitive \
+            --three-arm --frontier-xiv1-cgroup --qualification-stage primary --pairs 18 --competitive \
             --original-expensive-bin inputs/original/coding_agent_eval \
             --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \
             --cgroup-parent /sys/fs/cgroup/frontier11 --trial-timeout-s 180 \
@@ -404,7 +408,7 @@ jobs:
           set -euo pipefail
           python3 frontier13-calc-repo/runner.py --inputs inputs --assets assets \
             --fixture-evidence frontier13-evidence/fixture --out frontier13-evidence/stage3-diagnostics \
-            --three-arm --qualification-stage diagnostic --pairs 3 --competitive --diagnostic-mode \
+            --three-arm --frontier-xiv1-cgroup --qualification-stage diagnostic --pairs 3 --competitive --diagnostic-mode \
             --diagnostic-memory-stat-interval-ms 25 \
             --diagnostic-baseline-bin inputs/diagnostic-baseline/coding_agent_eval \
             --optimized-expensive-bin inputs/optimized/coding_agent_eval --expensive-retain-work-disk \

@@ -510,6 +510,12 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         "end_to_end_trial_wall_ms", "runner_subprocess_wall_ms", "producer_total_wall_ms",
         "useful_work_wall_ms", "trial_host_cpu_ms", "cgroup_memory_peak_bytes",
         "trial_io_read_bytes", "trial_io_write_bytes",
+        "xiv1_trial_root_cpu_ms", "xiv1_producer_cpu_ms",
+        "xiv1_trial_root_memory_peak_bytes", "xiv1_producer_memory_peak_bytes",
+        "xiv1_trial_root_memory_residency_mib_s", "xiv1_producer_memory_residency_mib_s",
+        "xiv1_trial_root_io_read_bytes", "xiv1_trial_root_io_write_bytes",
+        "xiv1_producer_io_read_bytes", "xiv1_producer_io_write_bytes",
+        "xiv1_memory_sample_coverage_ratio", "xiv1_memory_sampling_overhead_ms",
     )
     statistical_triplets = complete_triplets if stage == "primary" else []
     comparisons: dict[str, list[dict[str, Any]]] = {"B_vs_A": [], "B_vs_C": [], "A_vs_C": []}
@@ -520,7 +526,11 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             values = []
             for triplet in statistical_triplets:
                 trial = next(t for t in trials_by_triplet[triplet] if t.get("engine") == arm)
-                part = "accounting" if metric in ("trial_host_cpu_ms", "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes") else "timing"
+                part = (
+                    "accounting" if metric in ("trial_host_cpu_ms", "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes")
+                    else "frontier_xiv1_metrics" if metric.startswith("xiv1_")
+                    else "timing"
+                )
                 value = (trial.get(part) or {}).get(metric)
                 if _is_finite_nonneg(value):
                     values.append(float(value))
@@ -534,7 +544,11 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             record: dict[str, Any] = {"triplet_index": triplet}
             for metric in metric_names:
                 def get_value(arm: str) -> float | None:
-                    part = "accounting" if metric in ("trial_host_cpu_ms", "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes") else "timing"
+                    part = (
+                        "accounting" if metric in ("trial_host_cpu_ms", "cgroup_memory_peak_bytes", "trial_io_read_bytes", "trial_io_write_bytes")
+                        else "frontier_xiv1_metrics" if metric.startswith("xiv1_")
+                        else "timing"
+                    )
                     value = (group[arm].get(part) or {}).get(metric)
                     return float(value) if _is_finite_nonneg(value) else None
                 left_value, right_value = get_value(left), get_value(right)

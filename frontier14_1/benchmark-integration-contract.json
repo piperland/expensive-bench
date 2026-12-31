@@ -1,0 +1,127 @@
+{
+  "schema_version": 2,
+  "contract_id": "expensive-frontier-xiv.1-executable-qualification-contract",
+  "frontier": "XIV.1",
+  "status": "READY_FOR_CTO_HARDWARE_DISPATCH_ONLY_AFTER_REVIEW",
+  "commercial_release": "HOLD",
+  "production_isolation": "NOT_QUALIFIED",
+  "benchmark_repo": {
+    "repository": "piperland/expensive-bench",
+    "starting_parent_commit": "fa86ef064b1a363b24f320ef0145aaede8a02d26",
+    "authoritative_hardware_run_id": "52608738768",
+    "workflow_path": ".github/workflows/frontier-vii-c9398b3f-coding-agent-v3.yml",
+    "orchestration_module": "frontier13-calc-repo/orchestration.py"
+  },
+  "preserved_identities": {
+    "frontier_xiii_1_engine_commit": "dab8657660b73e9d647eea1b1bff23207baa7531",
+    "frontier_xiii_1_engine_tree": "c657b14f485c16a4cccc17bd123b63c5f877e9dd",
+    "frontier_xiii_1_gnu_coding_agent_eval_sha256": "e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6",
+    "frontier_xiv_immutable_checkpoint_commit": "4bbf3cf7f48ff97eb839260cfb6112774084da72",
+    "frontier_xiv_immutable_checkpoint_tree": "0f7b6a48c48ae4f566a9eaddacd5c8f21a2daea4",
+    "firecracker_version": "v1.18.0",
+    "omitted_vmlinux_sha256": "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+    "initramfs_sha256": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
+    "disk_ext4_sha256": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4"
+  },
+  "candidate_identity": {
+    "repository": "piperland/expensive",
+    "branch": "recovery/frontier-xiv-snapshot-cpu",
+    "commit": "42bbc398ce147a800e6d11cb8216f8002b27b0a1",
+    "tree": "476ee27580881b3cc102b3e76840829826daaea8",
+    "author_and_committer": "BluePhantom <128402149+Blu3Ph4ntom@users.noreply.github.com>",
+    "gnu_binaries": {
+      "expensive": "c6687edd5255172d07b772cad97ad11fd5af7f44ea0844b3ee72daf8a3568b47",
+      "coding_agent_eval": "f8effd2b4087d01991e272d9537540bc66cba38fbe22df52d7cc2b73833d3002",
+      "kvm_integration": "e808fb091ceb1be40763523c15e1a1bb195f38b7029f0465958ee5b0da8c6080",
+      "adversarial": "09b3e017c7428658afb0dbdc3e65ad7dcfeed9a3f123904366fadaedeb425885",
+      "vertical_slice": "9e03b6d2fc0ca2ccfa7fb1ab222f2a2f6a3dbad8ccb836585be6de808ec1c9ec"
+    },
+    "musl_binaries": {
+      "expensive": "05df641a737c1ba110c596cc38e1fa9a38656c6a3abac5d1641cd0f9bf258ebf",
+      "coding_agent_eval": "8e3c2fa3422260e72ab2cd86fe835e0908d4e49e865f20d36037214dadafcaba",
+      "kvm_integration": "58e41ebb28fca15721e2212a69c98aa118e99cc85dca59208e42df5f6f26212d",
+      "adversarial": "03f0eef9b42bf0e0fdf5d024e45ace04235e8300ba89ced40faf256038c6968b",
+      "vertical_slice": "f4fb3e0923ca17a94cde4d9c11f8af40622c85e7f02d57c0531cef85b431fea4"
+    },
+    "disk_integrity_default": "SHA256_ON_BY_DEFAULT_NON_FORGEABLE"
+  },
+  "preserved_regression_suite": {
+    "total_preserved_regressions": 86,
+    "breakdown": {
+      "frontier_xi": 49,
+      "frontier_xii": 14,
+      "frontier_xiii": 11,
+      "orchestration": 12
+    },
+    "frontier_xiv_1_contract_tests_added": 14
+  },
+  "core_hardware_qualification_suite": {
+    "total_kvm_tests": 46,
+    "gnu_kvm_tests": 23,
+    "musl_kvm_tests": 23,
+    "per_target_breakdown": {
+      "kvm_integration": 12,
+      "adversarial_kvm": 5,
+      "vertical_slice": 6
+    }
+  },
+  "cli_test_reconciliation": {
+    "frontier_xiv_reported": 14,
+    "frontier_xiv_1_actual_without_skip": 17,
+    "root_cause": "Frontier XIV invoked cargo test with --skip kvm_, which matched 3 non-KVM tests in cli_behavior.rs whose names contain the substring kvm_.",
+    "three_previously_skipped_non_kvm_cli_tests": [
+      "cli_run_rejects_unsupported_vcpu_count_before_kvm_access",
+      "qualify_kvm_script_rejects_unwritable_out_dir_and_removes_stale_summary_on_dirty_tree",
+      "qualify_kvm_script_fails_on_missing_executable_missing_kernel_hash_mismatch_and_hanging_stage"
+    ]
+  },
+  "hardware_trial_matrix": {
+    "integration_triplets": 1,
+    "balanced_primary_triplets": 18,
+    "isolated_diagnostic_triplets": 3,
+    "total_triplets": 22,
+    "arms": [
+      "firecracker_v1.18.0",
+      "expensive_xiii_1_gnu",
+      "expensive_xiv_1_gnu"
+    ],
+    "independent_retained_disk_verification": true,
+    "silent_fallback_prohibited": true,
+    "binary_sha256_binding_required": true
+  },
+  "hierarchical_cgroup_v2_accounting": {
+    "hierarchy": "trial_root_cgroup/producer",
+    "required_controllers": ["cpu", "memory", "io"],
+    "required_trial_root_metrics": [
+      "cpu_usage_usec",
+      "cpu_user_usec",
+      "cpu_system_usec",
+      "memory_peak_bytes",
+      "memory_residency_mib_s",
+      "memory_sample_coverage_ratio",
+      "memory_sampling_overhead_ms",
+      "io_read_bytes",
+      "io_write_bytes",
+      "wall_duration_ms"
+    ],
+    "required_nested_producer_metrics": [
+      "producer_cpu_usage_usec",
+      "producer_cpu_user_usec",
+      "producer_cpu_system_usec",
+      "producer_memory_peak_bytes",
+      "producer_memory_residency_mib_s",
+      "producer_io_read_bytes",
+      "producer_io_write_bytes",
+      "producer_pid_placement_verified",
+      "producer_escaped_pids"
+    ],
+    "invariants": {
+      "all_numeric_values_finite_and_nonnegative": true,
+      "min_memory_sample_coverage_ratio": 0.90,
+      "max_memory_sampling_overhead_ratio": 0.05,
+      "producer_cpu_le_trial_cpu_tolerance_usec": 2000,
+      "cpu_user_plus_system_reconciliation_tolerance_ratio": 0.02,
+      "missing_or_invalid_metrics_qualify_complete_economics": false
+    }
+  }
+}
