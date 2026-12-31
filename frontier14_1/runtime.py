@@ -197,12 +197,17 @@ class HierarchySampler:
         self.samples_root: list[tuple[float, int]] = []
         self.samples_producer: list[tuple[float, int]] = []
         self.overhead_ms = 0.0
+        self.cgroup_read_overhead_ms = 0.0
+        self.containment_check_overhead_ms = 0.0
+        self.sampling_control_overhead_ms = 0.0
         self.errors: list[str] = []
         self.escaped_pids: set[int] = set()
         self.observed_pids: set[int] = set()
         self.placement_observations = 0
         self.pgid: int | None = None
         self.root_pid: int | None = None
+        self.observer_started = 0.0
+        self.observer_ended = 0.0
         self.started = 0.0
         self.ended = 0.0
         self.stop_event = threading.Event()
@@ -213,13 +218,13 @@ class HierarchySampler:
     def set_process_group(self, pgid: int) -> None:
         self.pgid = pgid
         self.root_pid = pgid
-        self._check_processes()
 
     def start(self) -> None:
         if self.thread is not None:
             raise RuntimeError("sampler already started")
         if self.pgid is None or self.root_pid is None:
             raise RuntimeError("process group must be bound before sampling")
+        self.observer_started = time.monotonic()
         self._sample()
         if self.errors or self.escaped_pids:
             raise RuntimeError("initial process containment or cgroup sample failed")
@@ -263,19 +268,34 @@ class HierarchySampler:
                 self.errors.append(f"process_containment_check:{type(exc).__name__}:{exc}")
 
     def _sample(self) -> None:
-        before = time.monotonic()
+        sample_started = time.monotonic()
+        read_started = sample_started
         try:
             root_value = _read_current(self.root)
             producer_value = _read_current(self.producer)
-            now = time.monotonic()
+            sample_timestamp = time.monotonic()
             with self._lock:
-                self.samples_root.append((now, root_value))
-                self.samples_producer.append((now, producer_value))
+                self.samples_root.append((sample_timestamp, root_value))
+                self.samples_producer.append((sample_timestamp, producer_value))
         except Exception as exc:
+            sample_timestamp = time.monotonic()
             with self._lock:
                 self.errors.append(f"memory_current:{type(exc).__name__}:{exc}")
+        read_elapsed_ms = (time.monotonic() - read_started) * 1000.0
+        check_started = time.monotonic()
         self._check_processes()
-        self.overhead_ms += (time.monotonic() - before) * 1000.0
+        check_elapsed_ms = (time.monotonic() - check_started) * 1000.0
+        sample_elapsed_ms = (time.monotonic() - sample_started) * 1000.0
+        control_elapsed_ms = max(0.0, sample_elapsed_ms - read_elapsed_ms - check_elapsed_ms)
+        with self._lock:
+            self.cgroup_read_overhead_ms += read_elapsed_ms
+            self.containment_check_overhead_ms += check_elapsed_ms
+            self.sampling_control_overhead_ms += control_elapsed_ms
+            self.overhead_ms += sample_elapsed_ms
+            if not self.started and self.samples_root:
+                self.started = self.samples_root[0][0]
+            self.ended = sample_timestamp if self.samples_root else 0.0
+        self.observer_ended = time.monotonic()
 
     def _loop(self) -> None:
         while not self.stop_event.wait(self.interval):
@@ -283,7 +303,29 @@ class HierarchySampler:
 
     def stop(self) -> dict[str, Any]:
         if self.thread is None:
-            raise RuntimeError("sampler was not started")
+            receipt = {
+                "trial_start_monotonic_s": self.started,
+                "trial_end_monotonic_s": self.ended,
+                "observer_start_monotonic_s": self.observer_started,
+                "observer_end_monotonic_s": self.observer_ended,
+                "root_samples": list(self.samples_root),
+                "producer_samples": list(self.samples_producer),
+                "root_sample_count": len(self.samples_root),
+                "producer_sample_count": len(self.samples_producer),
+                "sample_count": len(self.samples_root),
+                "sampling_overhead_ms": self.overhead_ms,
+                "overhead_components_ms": {
+                    "cgroup_reads": self.cgroup_read_overhead_ms,
+                    "process_containment_checks": self.containment_check_overhead_ms,
+                    "sampling_control_and_bookkeeping": self.sampling_control_overhead_ms,
+                },
+                "observed_pids": sorted(self.observed_pids),
+                "placement_observations": self.placement_observations,
+                "escaped_pids": sorted(self.escaped_pids),
+                "errors": [*self.errors, "sampler_not_started"],
+            }
+            receipt["sampling_diagnostics"] = sampling_diagnostics(receipt, int(self.interval * 1000))
+            return receipt
         self.stop_event.set()
         self.thread.join(timeout=max(1.0, self.interval * 4))
         if self.thread.is_alive():
@@ -294,18 +336,30 @@ class HierarchySampler:
             root_samples = list(self.samples_root)
             producer_samples = list(self.samples_producer)
             errors = list(self.errors)
-        self.ended = root_samples[-1][0] if root_samples else 0.0
-        return {
-            "trial_start_monotonic_s": self.started,
-            "trial_end_monotonic_s": self.ended,
+        observer_end = self.observer_ended or time.monotonic()
+        receipt = {
+            "trial_start_monotonic_s": root_samples[0][0] if root_samples else 0.0,
+            "trial_end_monotonic_s": root_samples[-1][0] if root_samples else 0.0,
+            "observer_start_monotonic_s": self.observer_started,
+            "observer_end_monotonic_s": observer_end,
             "root_samples": root_samples,
             "producer_samples": producer_samples,
+            "root_sample_count": len(root_samples),
+            "producer_sample_count": len(producer_samples),
+            "sample_count": len(root_samples),
             "sampling_overhead_ms": self.overhead_ms,
+            "overhead_components_ms": {
+                "cgroup_reads": self.cgroup_read_overhead_ms,
+                "process_containment_checks": self.containment_check_overhead_ms,
+                "sampling_control_and_bookkeeping": self.sampling_control_overhead_ms,
+            },
             "observed_pids": sorted(self.observed_pids),
             "placement_observations": self.placement_observations,
             "escaped_pids": sorted(self.escaped_pids),
             "errors": errors,
         }
+        receipt["sampling_diagnostics"] = sampling_diagnostics(receipt, int(self.interval * 1000))
+        return receipt
 
 
 def integrate_residency(samples: list[tuple[float, int]], start: float, end: float, max_gap_s: float) -> tuple[float, float]:
@@ -333,36 +387,124 @@ def integrate_residency(samples: list[tuple[float, int]], start: float, end: flo
     return byte_seconds / (1024 * 1024), min(1.0, covered / duration)
 
 
-def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt: dict[str, Any], wall_ms: float, interval_ms: int = 25) -> dict[str, Any]:
-    if sampler_receipt.get("errors"):
-        raise RuntimeError("sampler errors: " + "; ".join(sampler_receipt["errors"]))
+class SamplingAccountingError(RuntimeError):
+    def __init__(self, message: str, diagnostics: dict[str, Any]):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def validate_sampling_bounds(
+    overhead_ms: float,
+    observer_wall_ms: float,
+    root_coverage_ratio: float,
+    producer_coverage_ratio: float,
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    values = (overhead_ms, observer_wall_ms, root_coverage_ratio, producer_coverage_ratio)
+    if not all(math.isfinite(value) for value in values):
+        reasons.append("sampling_measurement_non_finite")
+    if overhead_ms < 0 or observer_wall_ms <= 0:
+        reasons.append("sampling_measurement_out_of_range")
+    ratio = overhead_ms / observer_wall_ms if observer_wall_ms > 0 else None
+    if ratio is not None and ratio > 0.05:
+        reasons.append("sampling_overhead_exceeds_5_percent")
+    if root_coverage_ratio < 0.90:
+        reasons.append("trial_root_memory_coverage_below_90_percent")
+    if producer_coverage_ratio < 0.90:
+        reasons.append("producer_memory_coverage_below_90_percent")
+    return {
+        "sampling_overhead_ratio": ratio,
+        "max_sampling_overhead_ratio": 0.05,
+        "min_memory_sample_coverage_ratio": 0.90,
+        "valid": not reasons,
+        "failure_reasons": reasons,
+    }
+
+
+def sampling_diagnostics(sampler_receipt: dict[str, Any], interval_ms: int = 25) -> dict[str, Any]:
+    root_samples = sampler_receipt.get("root_samples") if isinstance(sampler_receipt.get("root_samples"), list) else []
+    producer_samples = sampler_receipt.get("producer_samples") if isinstance(sampler_receipt.get("producer_samples"), list) else []
+    overhead = sampler_receipt.get("sampling_overhead_ms")
+    observer_start = sampler_receipt.get("observer_start_monotonic_s")
+    observer_end = sampler_receipt.get("observer_end_monotonic_s")
+    observer_wall_ms = None
+    if isinstance(observer_start, (int, float)) and isinstance(observer_end, (int, float)):
+        observer_wall_ms = (float(observer_end) - float(observer_start)) * 1000.0
+    diagnostics: dict[str, Any] = {
+        "sample_count": len(root_samples),
+        "root_sample_count": len(root_samples),
+        "producer_sample_count": len(producer_samples),
+        "memory_sample_window_ms": None,
+        "observer_wall_duration_ms": observer_wall_ms,
+        "sampling_overhead_ms": overhead,
+        "sampling_overhead_ratio": None,
+        "root_memory_sample_coverage_ratio": None,
+        "producer_memory_sample_coverage_ratio": None,
+        "root_memory_residency_mib_s": None,
+        "producer_memory_residency_mib_s": None,
+        "overhead_components_ms": sampler_receipt.get("overhead_components_ms"),
+        "failure_reasons": list(sampler_receipt.get("errors") or []),
+        "valid": False,
+    }
     if sampler_receipt.get("escaped_pids"):
-        raise RuntimeError(f"producer process escaped cgroup: {sampler_receipt['escaped_pids']}")
+        diagnostics["failure_reasons"].append("producer_process_escaped_cgroup")
     if not sampler_receipt.get("observed_pids") or sampler_receipt.get("placement_observations", 0) <= 0:
-        raise RuntimeError("producer process placement was never observed in the nested cgroup")
+        diagnostics["failure_reasons"].append("producer_process_placement_not_observed")
+    if not root_samples or not producer_samples:
+        diagnostics["failure_reasons"].append("memory_samples_missing")
+        return diagnostics
+    try:
+        start = float(sampler_receipt["trial_start_monotonic_s"])
+        end = float(sampler_receipt["trial_end_monotonic_s"])
+        diagnostics["memory_sample_window_ms"] = (end - start) * 1000.0
+        max_gap = max(interval_ms / 1000.0 * 2.5, 0.03)
+        root_res, root_cov = integrate_residency(root_samples, start, end, max_gap)
+        producer_res, producer_cov = integrate_residency(producer_samples, start, end, max_gap)
+        diagnostics["root_memory_sample_coverage_ratio"] = root_cov
+        diagnostics["producer_memory_sample_coverage_ratio"] = producer_cov
+        diagnostics["root_memory_residency_mib_s"] = root_res
+        diagnostics["producer_memory_residency_mib_s"] = producer_res
+    except Exception as exc:
+        diagnostics["failure_reasons"].append(f"memory_residency:{type(exc).__name__}:{exc}")
+        return diagnostics
+    if not isinstance(overhead, (int, float)) or isinstance(overhead, bool):
+        diagnostics["failure_reasons"].append("sampling_overhead_missing_or_invalid")
+        return diagnostics
+    if not isinstance(observer_wall_ms, (int, float)) or isinstance(observer_wall_ms, bool):
+        diagnostics["failure_reasons"].append("observer_wall_duration_missing_or_invalid")
+        return diagnostics
+    bounds = validate_sampling_bounds(
+        float(overhead), float(observer_wall_ms), root_cov, producer_cov
+    )
+    diagnostics["sampling_overhead_ratio"] = bounds["sampling_overhead_ratio"]
+    diagnostics["failure_reasons"].extend(bounds["failure_reasons"])
+    diagnostics["valid"] = not diagnostics["failure_reasons"] and bounds["valid"]
+    return diagnostics
+
+
+def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt: dict[str, Any], wall_ms: float, interval_ms: int = 25) -> dict[str, Any]:
+    diagnostics = sampling_diagnostics(sampler_receipt, interval_ms)
+    if not diagnostics["valid"]:
+        detail = "; ".join(diagnostics["failure_reasons"]) or "sampling_metrics_invalid"
+        raise SamplingAccountingError(detail, diagnostics)
     start = float(sampler_receipt["trial_start_monotonic_s"])
     end = float(sampler_receipt["trial_end_monotonic_s"])
     measured_wall_ms = (end - start) * 1000.0
     if not math.isfinite(wall_ms) or wall_ms <= 0 or not math.isclose(wall_ms, measured_wall_ms, rel_tol=0.01, abs_tol=2.0):
-        raise RuntimeError("sampler wall interval does not reconcile with the recorded measurement")
-    max_gap = max(interval_ms / 1000.0 * 2.5, 0.03)
-    root_res, root_cov = integrate_residency(sampler_receipt["root_samples"], start, end, max_gap)
-    prod_res, prod_cov = integrate_residency(sampler_receipt["producer_samples"], start, end, max_gap)
-    if min(root_cov, prod_cov) < 0.90:
-        raise RuntimeError(f"memory sampling coverage below contract: root={root_cov:.4f} producer={prod_cov:.4f}")
-    sampling_overhead = float(sampler_receipt["sampling_overhead_ms"])
-    if not math.isfinite(sampling_overhead) or sampling_overhead < 0 or sampling_overhead / measured_wall_ms > 0.05:
-        raise RuntimeError("memory sampling overhead exceeds the 5% measurement bound")
+        diagnostics["failure_reasons"].append("sampler_wall_interval_does_not_reconcile")
+        diagnostics["reported_wall_duration_ms"] = wall_ms
+        diagnostics["valid"] = False
+        raise SamplingAccountingError("sampler wall interval does not reconcile with the recorded measurement", diagnostics)
     root_values = _read_scope(root)
     producer_values = _read_scope(producer, "producer_")
     root_values.update({
-        "memory_residency_mib_s": root_res,
-        "memory_sample_coverage_ratio": root_cov,
+        "memory_residency_mib_s": diagnostics["root_memory_residency_mib_s"],
+        "memory_sample_coverage_ratio": diagnostics["root_memory_sample_coverage_ratio"],
         "memory_sampling_overhead_ms": float(sampler_receipt["sampling_overhead_ms"]),
         "wall_duration_ms": float(wall_ms),
     })
     producer_values.update({
-        "producer_memory_residency_mib_s": prod_res,
+        "producer_memory_residency_mib_s": diagnostics["producer_memory_residency_mib_s"],
         "producer_pid_placement_verified": True,
         "producer_escaped_pids": len(sampler_receipt["escaped_pids"]),
     })
@@ -370,7 +512,8 @@ def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt:
         "hierarchy_verified": True,
         "trial_root": root_values,
         "nested_producer": producer_values,
-        "scope_disclosure": "Cgroup resource counters cover the trial-root/producer hierarchy from post-placement sampler start through the final sample. Runner clone, cgroup setup/placement, independent host verification, and cgroup removal remain outside the cgroup. Outer end-to-end wall is measured separately; full lifecycle resource economics are not qualified.",
+        "sampling_diagnostics": diagnostics,
+        "scope_disclosure": "Cgroup resource counters cover the trial-root/producer hierarchy from verified placement through the final sample. Observer overhead includes initial/final cgroup reads, containment checks, and active sampling bookkeeping; observer wall duration spans the same actual interval and is not padded. Runner clone, cgroup setup/placement, independent host verification, and cgroup removal remain outside the cgroup. Outer end-to-end wall is measured separately; full lifecycle resource economics are not qualified.",
         "complete_lifecycle_economics_qualified": False,
     }
 

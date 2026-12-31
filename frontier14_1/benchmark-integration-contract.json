@@ -53,7 +53,7 @@
       "frontier_xiii": 11,
       "orchestration": 12
     },
-    "frontier_xiv_1_contract_tests_added": 14
+    "frontier_xiv_1_contract_tests_added": 16
   },
   "core_hardware_qualification_suite": {
     "total_kvm_tests": 46,
@@ -123,5 +123,19 @@
       "cpu_user_plus_system_reconciliation_tolerance_ratio": 0.02,
       "missing_or_invalid_metrics_qualify_complete_economics": false
     }
+  },
+  "sampling_calibration": {
+    "measurement_boundary": "observer wall starts before initial cgroup reads and ends after final cgroup reads and containment check; overhead includes all cgroup reads, containment scans, and active sampling bookkeeping in that interval",
+    "max_sampling_overhead_ratio": 0.05,
+    "min_memory_sample_coverage_ratio": 0.90,
+    "sample_interval_ms": 25,
+    "competitive_measurements_include_calibration": false,
+    "cohorts": [
+      {"name": "short_integration", "work_units": 64, "performance_gate": false},
+      {"name": "medium_fixed_work", "work_units": 512, "performance_gate": true, "minimum_observer_wall_ms": 250},
+      {"name": "long_fixed_work", "work_units": 2048, "performance_gate": true, "minimum_observer_wall_ms": 1000}
+    ],
+    "padding_or_sleep_to_meet_duration_is_prohibited": true,
+    "failed_cohorts_must_preserve_observed_metrics_and_reasons": true
   }
 }

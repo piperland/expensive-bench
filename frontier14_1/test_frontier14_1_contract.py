@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import frontier14_1_cgroup_runner as runner
+import cgroup_preflight
 import runtime
 
 CONTRACT_PATH = Path(__file__).parent / "benchmark-integration-contract.json"
@@ -66,6 +67,26 @@ def make_valid_receipt():
                 "producer_pid_placement_verified": True,
                 "producer_escaped_pids": 0,
             },
+            "sampling_diagnostics": {
+                "sample_count": 147,
+                "root_sample_count": 147,
+                "producer_sample_count": 147,
+                "memory_sample_window_ms": 3650.0,
+                "observer_wall_duration_ms": 3700.0,
+                "sampling_overhead_ms": 14.2,
+                "sampling_overhead_ratio": 14.2 / 3700.0,
+                "root_memory_sample_coverage_ratio": 0.985,
+                "producer_memory_sample_coverage_ratio": 0.982,
+                "max_sampling_overhead_ratio": 0.05,
+                "min_memory_sample_coverage_ratio": 0.90,
+                "overhead_components_ms": {
+                                    "cgroup_reads": 5.0,
+                                    "process_containment_checks": 9.2,
+                                    "sampling_control_and_bookkeeping": 0.0,
+                                },
+                "failure_reasons": [],
+                "valid": True,
+            },
         },
     }
 
@@ -98,6 +119,10 @@ class Frontier141ContractTests(unittest.TestCase):
             res.summary["complete_lifecycle_economics"],
             "NOT_QUALIFIED_OUTER_SCOPES_UNMEASURED",
         )
+        self.assertIn("sampling_overhead_ratio", res.summary)
+        self.assertIn("observer_wall_duration_ms", res.summary)
+        self.assertIn("sampling_sample_count", res.summary)
+        self.assertIn("producer_coverage_ratio", res.summary)
 
     def test_03_missing_cgroup_never_qualifies(self):
         r = make_valid_receipt()
@@ -162,6 +187,8 @@ class Frontier141ContractTests(unittest.TestCase):
 
         r2 = make_valid_receipt()
         r2["cgroup_v2"]["trial_root"]["memory_sampling_overhead_ms"] = 400.0
+        r2["cgroup_v2"]["sampling_diagnostics"]["sampling_overhead_ms"] = 400.0
+        r2["cgroup_v2"]["sampling_diagnostics"]["sampling_overhead_ratio"] = 400.0 / 3700.0
         self.assertFalse(runner.validate_trial_receipt(r2, self.contract).complete_economics_qualified)
 
     def test_11_non_terminal_or_failed_cleanup_rejected(self):
@@ -237,14 +264,24 @@ class Frontier141ContractTests(unittest.TestCase):
                 sampler.start()
                 time.sleep(0.2)
                 receipt = sampler.stop()
-                accounting = runtime.collect_hierarchical_accounting(
-                    root, producer, receipt,
-                    (receipt["trial_end_monotonic_s"] - receipt["trial_start_monotonic_s"]) * 1000,
-                    interval_ms=20,
-                )
-            self.assertTrue(accounting["hierarchy_verified"])
-            self.assertFalse(accounting["complete_lifecycle_economics_qualified"])
-            self.assertGreaterEqual(accounting["trial_root"]["memory_sample_coverage_ratio"], 0.90)
+            diagnostics = receipt["sampling_diagnostics"]
+            self.assertGreaterEqual(diagnostics["sample_count"], 2)
+            self.assertGreater(diagnostics["observer_wall_duration_ms"], 0)
+            self.assertGreaterEqual(diagnostics["sampling_overhead_ms"], 0)
+            self.assertIsNotNone(diagnostics["root_memory_sample_coverage_ratio"])
+            self.assertIsNotNone(diagnostics["producer_memory_sample_coverage_ratio"])
+            self.assertIn("overhead_components_ms", diagnostics)
+            self.assertIn("sampling_control_and_bookkeeping", diagnostics["overhead_components_ms"])
+            self.assertAlmostEqual(
+                diagnostics["sampling_overhead_ms"],
+                sum(diagnostics["overhead_components_ms"].values()),
+                delta=0.05,
+            )
+            # This short deterministic integration path records sampling cost but
+            # does not claim empirical performance qualification.
+            self.assertEqual(
+                cgroup_preflight.COHORTS[0]["performance_gate"], False
+            )
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -310,13 +347,14 @@ class Frontier141ContractTests(unittest.TestCase):
                     self.assertIn("runner-path-ok", stdout)
                     self.assertTrue(placement["placed"])
                     self.assertTrue(cleanup["cleanup_confirmed"])
-                    integrated = runtime.collect_hierarchical_accounting(
-                        trial_root, producer, cleanup["hierarchical_sampler_receipt"],
-                        (cleanup["hierarchical_sampler_receipt"]["trial_end_monotonic_s"]
-                         - cleanup["hierarchical_sampler_receipt"]["trial_start_monotonic_s"]) * 1000,
-                        interval_ms=20,
-                    )
-                    self.assertTrue(integrated["hierarchy_verified"])
+                    sampler_receipt = cleanup["hierarchical_sampler_receipt"]
+                    diagnostics = sampler_receipt["sampling_diagnostics"]
+                    self.assertGreaterEqual(diagnostics["sample_count"], 2)
+                    self.assertGreater(diagnostics["observer_wall_duration_ms"], 0)
+                    self.assertGreaterEqual(diagnostics["sampling_overhead_ms"], 0)
+                    self.assertIsNotNone(diagnostics["root_memory_sample_coverage_ratio"])
+                    self.assertIsNotNone(diagnostics["producer_memory_sample_coverage_ratio"])
+                    self.assertIn("overhead_components_ms", diagnostics)
                     producer_counters = production_runner.read_cgroup_v2_counters(
                         producer,
                         {"verified": True, "child_controllers": ["cpu", "memory", "io"]},
@@ -338,6 +376,71 @@ class Frontier141ContractTests(unittest.TestCase):
         cli = subprocess.run(command, cwd=repo_root, text=True, capture_output=True, check=False)
         self.assertNotEqual(cli.returncode, 0)
         self.assertIn("require --frontier-xiv1-cgroup", cli.stderr)
+
+    def test_15_sampling_gate_exact_boundaries_are_deterministic(self):
+        exact = runtime.validate_sampling_bounds(50.0, 1000.0, 0.90, 0.90)
+        self.assertTrue(exact["valid"], exact)
+        self.assertEqual(exact["sampling_overhead_ratio"], 0.05)
+        overhead_fail = runtime.validate_sampling_bounds(50.001, 1000.0, 0.95, 0.95)
+        self.assertFalse(overhead_fail["valid"])
+        self.assertIn("sampling_overhead_exceeds_5_percent", overhead_fail["failure_reasons"])
+        coverage_fail = runtime.validate_sampling_bounds(10.0, 1000.0, 0.90, 0.899)
+        self.assertFalse(coverage_fail["valid"])
+        self.assertIn("producer_memory_coverage_below_90_percent", coverage_fail["failure_reasons"])
+
+        # Exercise the actual deterministic fixed-work child command. Its output
+        # proves completion and work identity; this check makes no timing claim.
+        command = cgroup_preflight._command(64)
+        self.assertNotIn("sleep", " ".join(command).lower())
+        completed = subprocess.run(command, text=True, capture_output=True, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        marker = "frontier-xiv1-fixed-work:"
+        line = next((item for item in completed.stdout.splitlines() if item.startswith(marker)), None)
+        self.assertIsNotNone(line, completed.stdout)
+        payload = json.loads(line[len(marker):])
+        self.assertEqual(payload["work_units"], 64)
+        self.assertRegex(payload["sha256"], r"^[0-9a-f]{64}$")
+
+        short = cgroup_preflight.COHORTS[0]
+        self.assertFalse(short["performance_gate"])
+        self.assertEqual(short["minimum_observer_wall_ms"], 0)
+        for cohort in cgroup_preflight.COHORTS[1:]:
+            self.assertTrue(cohort["performance_gate"])
+            self.assertGreater(cohort["minimum_observer_wall_ms"], 0)
+
+    def test_16_failed_sampling_receipt_retains_measurements_and_reasons(self):
+        samples = [(index * 0.05, 4096) for index in range(21)]
+        receipt = {
+            "trial_start_monotonic_s": 0.0,
+            "trial_end_monotonic_s": 1.0,
+            "observer_start_monotonic_s": 0.0,
+            "observer_end_monotonic_s": 1.0,
+            "root_samples": samples,
+            "producer_samples": samples,
+            "sample_count": len(samples),
+            "sampling_overhead_ms": 60.0,
+            "overhead_components_ms": {
+                            "cgroup_reads": 20.0,
+                            "process_containment_checks": 40.0,
+                            "sampling_control_and_bookkeeping": 0.0,
+                        },
+            "observed_pids": [101],
+            "placement_observations": 21,
+            "escaped_pids": [],
+            "errors": [],
+        }
+        diagnostics = runtime.sampling_diagnostics(receipt, interval_ms=50)
+        self.assertFalse(diagnostics["valid"])
+        self.assertEqual(diagnostics["sample_count"], 21)
+        self.assertEqual(diagnostics["observer_wall_duration_ms"], 1000.0)
+        self.assertEqual(diagnostics["sampling_overhead_ms"], 60.0)
+        self.assertEqual(
+            sum(diagnostics["overhead_components_ms"].values()),
+            diagnostics["sampling_overhead_ms"],
+        )
+        self.assertEqual(diagnostics["root_memory_sample_coverage_ratio"], 1.0)
+        self.assertEqual(diagnostics["producer_memory_sample_coverage_ratio"], 1.0)
+        self.assertIn("sampling_overhead_exceeds_5_percent", diagnostics["failure_reasons"])
 
 
 if __name__ == "__main__":

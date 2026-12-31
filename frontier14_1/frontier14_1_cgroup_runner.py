@@ -233,6 +233,50 @@ def validate_trial_receipt(
         errors.append("cgroup_scope_disclosure_missing")
     if producer.get("producer_pid_placement_verified") is not True:
         errors.append("producer_pid_placement_not_verified")
+    sampling = cg.get("sampling_diagnostics")
+    if not isinstance(sampling, dict):
+        errors.append("sampling_diagnostics_missing")
+    else:
+        if sampling.get("valid") is not True:
+            errors.append("sampling_diagnostics_not_valid")
+        if sampling.get("failure_reasons") != []:
+            errors.append("sampling_diagnostics_has_failure_reasons")
+        for key in ("sample_count", "root_sample_count", "producer_sample_count"):
+            value = sampling.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 2:
+                errors.append(f"sampling_{key}_invalid")
+        if sampling.get("root_sample_count") != sampling.get("producer_sample_count"):
+            errors.append("root_producer_sample_count_mismatch")
+        for key in ("observer_wall_duration_ms", "sampling_overhead_ms", "sampling_overhead_ratio",
+                    "root_memory_sample_coverage_ratio", "producer_memory_sample_coverage_ratio",
+                    "memory_sample_window_ms"):
+            if not _is_finite_nonnegative(sampling.get(key)):
+                errors.append(f"sampling_{key}_invalid")
+        if _is_finite_nonnegative(sampling.get("observer_wall_duration_ms")) and sampling["observer_wall_duration_ms"] <= 0:
+            errors.append("sampling_observer_wall_must_be_positive")
+        if (_is_finite_nonnegative(sampling.get("sampling_overhead_ratio"))
+                and sampling["sampling_overhead_ratio"] > float(inv["max_memory_sampling_overhead_ratio"])):
+            errors.append("sampling_overhead_ratio_exceeds_limit")
+        min_cov = float(inv["min_memory_sample_coverage_ratio"])
+        for key in ("root_memory_sample_coverage_ratio", "producer_memory_sample_coverage_ratio"):
+            value = sampling.get(key)
+            if _is_finite_nonnegative(value) and (value < min_cov or value > 1.0):
+                errors.append(f"{key}_out_of_bounds")
+        overhead = sampling.get("sampling_overhead_ms")
+        observer_wall = sampling.get("observer_wall_duration_ms")
+        ratio = sampling.get("sampling_overhead_ratio")
+        if _is_finite_nonnegative(overhead) and _is_finite_nonnegative(observer_wall) and observer_wall > 0 and _is_finite_nonnegative(ratio):
+            if not math.isclose(float(overhead) / float(observer_wall), float(ratio), rel_tol=1e-6, abs_tol=1e-9):
+                errors.append("sampling_overhead_ratio_mismatch")
+        if _is_finite_nonnegative(trial.get("memory_sample_coverage_ratio")) and _is_finite_nonnegative(sampling.get("root_memory_sample_coverage_ratio")):
+            if not math.isclose(float(trial["memory_sample_coverage_ratio"]), float(sampling["root_memory_sample_coverage_ratio"]), rel_tol=1e-6, abs_tol=1e-9):
+                errors.append("sampling_root_coverage_metric_mismatch")
+        if _is_finite_nonnegative(trial.get("memory_sampling_overhead_ms")) and _is_finite_nonnegative(overhead):
+            if not math.isclose(float(trial["memory_sampling_overhead_ms"]), float(overhead), rel_tol=1e-6, abs_tol=1e-6):
+                errors.append("sampling_overhead_metric_mismatch")
+        if _is_finite_nonnegative(trial.get("wall_duration_ms")) and _is_finite_nonnegative(sampling.get("memory_sample_window_ms")):
+            if not math.isclose(float(trial["wall_duration_ms"]), float(sampling["memory_sample_window_ms"]), rel_tol=0.01, abs_tol=2.0):
+                errors.append("sampling_memory_window_mismatch")
     escaped = producer.get("producer_escaped_pids")
     if not isinstance(escaped, int) or isinstance(escaped, bool) or escaped != 0:
         errors.append(f"producer_escaped_pids_nonzero:{escaped}")
@@ -294,7 +338,7 @@ def validate_trial_receipt(
 
     wall_ms = float(trial["wall_duration_ms"])
     overhead_ms = float(trial["memory_sampling_overhead_ms"])
-    if wall_ms > 0.0 and (overhead_ms / wall_ms) > float(inv["max_memory_sampling_overhead_ratio"]):
+    if not isinstance(sampling, dict) or sampling.get("sampling_overhead_ratio", math.inf) > float(inv["max_memory_sampling_overhead_ratio"]):
         errors.append("memory_sampling_overhead_exceeds_limit")
 
     ok = len(errors) == 0
@@ -313,6 +357,10 @@ def validate_trial_receipt(
             "memory_residency_mib_s": float(trial["memory_residency_mib_s"]),
             "coverage_ratio": cov,
             "sampling_overhead_ms": overhead_ms,
+            "sampling_overhead_ratio": (sampling or {}).get("sampling_overhead_ratio") if isinstance(sampling, dict) else None,
+            "observer_wall_duration_ms": (sampling or {}).get("observer_wall_duration_ms") if isinstance(sampling, dict) else None,
+            "sampling_sample_count": (sampling or {}).get("sample_count") if isinstance(sampling, dict) else None,
+            "producer_coverage_ratio": (sampling or {}).get("producer_memory_sample_coverage_ratio") if isinstance(sampling, dict) else None,
             "error_count": len(errors),
             "complete_lifecycle_economics": "NOT_QUALIFIED_OUTER_SCOPES_UNMEASURED",
         },
@@ -327,6 +375,8 @@ def validate_campaign_contract(contract: Dict[str, Any]) -> List[str]:
     br = reg.get("breakdown", {})
     if sum(br.values()) != 86 or br.get("frontier_xi") != 49 or br.get("frontier_xii") != 14 or br.get("frontier_xiii") != 11 or br.get("orchestration") != 12:
         errs.append("regression_breakdown_mismatch")
+    if reg.get("frontier_xiv_1_contract_tests_added") != 16:
+        errs.append("expected_16_frontier_xiv1_contract_tests")
 
     hw = contract.get("core_hardware_qualification_suite", {})
     if hw.get("total_kvm_tests") != 46 or hw.get("gnu_kvm_tests") != 23 or hw.get("musl_kvm_tests") != 23:
@@ -344,4 +394,20 @@ def validate_campaign_contract(contract: Dict[str, Any]) -> List[str]:
         errs.append("retained_disk_verification_disabled")
     if contract.get("hierarchical_cgroup_v2_accounting", {}).get("invariants", {}).get("missing_or_invalid_metrics_qualify_complete_economics") is not False:
         errs.append("missing_metrics_must_never_qualify")
+    calibration = contract.get("sampling_calibration", {})
+    expected_cohorts = [
+        {"name": "short_integration", "work_units": 64, "performance_gate": False},
+        {"name": "medium_fixed_work", "work_units": 512, "performance_gate": True, "minimum_observer_wall_ms": 250},
+        {"name": "long_fixed_work", "work_units": 2048, "performance_gate": True, "minimum_observer_wall_ms": 1000},
+    ]
+    if calibration.get("cohorts") != expected_cohorts:
+        errs.append("sampling_calibration_cohort_contract_mismatch")
+    if calibration.get("max_sampling_overhead_ratio") != 0.05:
+        errs.append("sampling_overhead_limit_must_remain_5_percent")
+    if calibration.get("min_memory_sample_coverage_ratio") != 0.90:
+        errs.append("sampling_coverage_limit_must_remain_90_percent")
+    if calibration.get("competitive_measurements_include_calibration") is not False:
+        errs.append("calibration_must_be_separate_from_competitive_trials")
+    if calibration.get("padding_or_sleep_to_meet_duration_is_prohibited") is not True:
+        errs.append("calibration_must_not_pad_duration")
     return errs

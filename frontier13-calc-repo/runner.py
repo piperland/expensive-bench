@@ -61,9 +61,11 @@ from validator import (  # noqa: E402
 )
 from runtime import (  # noqa: E402
     HierarchySampler,
+    SamplingAccountingError,
     cleanup_hierarchy,
     collect_hierarchical_accounting,
     prepare_trial_hierarchy,
+    sampling_diagnostics,
 )
 from frontier14_1_cgroup_runner import (  # noqa: E402
     validate_trial_receipt as validate_xiv1_trial_receipt,
@@ -1419,7 +1421,10 @@ def _run_in_cgroup(
             except subprocess.TimeoutExpired:
                 stdout, stderr = "", ""
             cleanup["hierarchical_sampler_error"] = f"{type(exc).__name__}: {exc}"
-            cleanup["hierarchical_sampler_receipt"] = {"errors": [cleanup["hierarchical_sampler_error"]]}
+            sampler_receipt = hierarchy_sampler.stop()
+            sampler_receipt["errors"] = [*sampler_receipt.get("errors", []), cleanup["hierarchical_sampler_error"]]
+            sampler_receipt["sampling_diagnostics"] = sampling_diagnostics(sampler_receipt)
+            cleanup["hierarchical_sampler_receipt"] = sampler_receipt
             placement["placed"] = False
             placement["error_detail"] = cleanup["hierarchical_sampler_error"]
             return None, False, stdout, stderr, (time.monotonic() - t0) * 1000.0, cleanup, placement
@@ -2129,6 +2134,10 @@ def run_session(
                             except Exception as exc:
                                 cleanup_info["cleanup_confirmed"] = False
                                 cleanup_info["hierarchical_accounting_error"] = f"{type(exc).__name__}: {exc}"
+                                cleanup_info["hierarchical_accounting_diagnostics"] = (
+                                    exc.diagnostics if isinstance(exc, SamplingAccountingError)
+                                    else sampling_diagnostics(xiv1_sampler_receipt, interval_ms=25)
+                                )
                         hierarchy_cleanup = cleanup_hierarchy(hierarchy_root, child_dir) if hierarchy_root is not None else {
                             "producer_removed": False, "trial_root_removed": False,
                             "errors": ["trial root unavailable"],
@@ -2302,6 +2311,7 @@ def run_session(
                         if xiv1_accounting is not None:
                             root_metrics = xiv1_accounting["trial_root"]
                             producer_metrics = xiv1_accounting["nested_producer"]
+                            sampling_metrics = xiv1_accounting["sampling_diagnostics"]
                             trial_record["frontier_xiv1_metrics"] = {
                                 "xiv1_trial_root_cpu_ms": root_metrics["cpu_usage_usec"] / 1000.0,
                                 "xiv1_producer_cpu_ms": producer_metrics["producer_cpu_usage_usec"] / 1000.0,
@@ -2314,7 +2324,11 @@ def run_session(
                                 "xiv1_producer_io_read_bytes": producer_metrics["producer_io_read_bytes"],
                                 "xiv1_producer_io_write_bytes": producer_metrics["producer_io_write_bytes"],
                                 "xiv1_memory_sample_coverage_ratio": root_metrics["memory_sample_coverage_ratio"],
+                                "xiv1_producer_memory_sample_coverage_ratio": sampling_metrics["producer_memory_sample_coverage_ratio"],
                                 "xiv1_memory_sampling_overhead_ms": root_metrics["memory_sampling_overhead_ms"],
+                                "xiv1_sampling_overhead_ratio": sampling_metrics["sampling_overhead_ratio"],
+                                "xiv1_sampling_observer_wall_ms": sampling_metrics["observer_wall_duration_ms"],
+                                "xiv1_sampling_sample_count": sampling_metrics["sample_count"],
                             }
                             lifecycle = trial_record.get("lifecycle_accounting") or {}
                             producer_scope = lifecycle.get("producer_subprocess_tree")
@@ -2322,7 +2336,7 @@ def run_session(
                                 producer_scope.update({
                                     "memory_residency_byte_seconds": producer_metrics["producer_memory_residency_mib_s"] * 1024 * 1024,
                                     "memory_residency_status": "MEASURED_CGROUP_V2_MEMORY_CURRENT_TRAPEZOID",
-                                    "memory_sample_coverage_ratio": root_metrics["memory_sample_coverage_ratio"],
+                                    "memory_sample_coverage_ratio": sampling_metrics["producer_memory_sample_coverage_ratio"],
                                     "memory_sampling_overhead_ms": root_metrics["memory_sampling_overhead_ms"],
                                 })
                     trial_record["cleanup"] = cleanup_info

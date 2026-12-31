@@ -515,7 +515,9 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         "xiv1_trial_root_memory_residency_mib_s", "xiv1_producer_memory_residency_mib_s",
         "xiv1_trial_root_io_read_bytes", "xiv1_trial_root_io_write_bytes",
         "xiv1_producer_io_read_bytes", "xiv1_producer_io_write_bytes",
-        "xiv1_memory_sample_coverage_ratio", "xiv1_memory_sampling_overhead_ms",
+        "xiv1_memory_sample_coverage_ratio", "xiv1_producer_memory_sample_coverage_ratio",
+        "xiv1_memory_sampling_overhead_ms", "xiv1_sampling_overhead_ratio",
+        "xiv1_sampling_observer_wall_ms", "xiv1_sampling_sample_count",
     )
     statistical_triplets = complete_triplets if stage == "primary" else []
     comparisons: dict[str, list[dict[str, Any]]] = {"B_vs_A": [], "B_vs_C": [], "A_vs_C": []}
