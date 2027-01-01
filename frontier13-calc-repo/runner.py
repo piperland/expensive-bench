@@ -64,6 +64,7 @@ from runtime import (  # noqa: E402
     SamplingAccountingError,
     cleanup_hierarchy,
     collect_hierarchical_accounting,
+    parse_io_stat_detailed as _runtime_parse_io_stat_detailed,
     prepare_trial_hierarchy,
     sampling_diagnostics,
 )
@@ -289,20 +290,9 @@ def parse_cpu_stat(text: str) -> dict[str, float | None] | None:
     }
 
 
-def parse_io_stat(text: str) -> tuple[int, int]:
-    rbytes = 0
-    wbytes = 0
-    for line in text.splitlines():
-        for tok in line.strip().split():
-            if tok.startswith("rbytes="):
-                val = tok.split("=", 1)[1]
-                if val.isdigit():
-                    rbytes += int(val)
-            elif tok.startswith("wbytes="):
-                val = tok.split("=", 1)[1]
-                if val.isdigit():
-                    wbytes += int(val)
-    return rbytes, wbytes
+def parse_io_stat(text: str, *, allow_empty: bool = False) -> tuple[int, int]:
+    parsed = _runtime_parse_io_stat_detailed(text, allow_empty=allow_empty)
+    return int(parsed["read_bytes"]), int(parsed["write_bytes"])
 
 
 def parse_memory_events(text: str) -> dict[str, int]:
@@ -354,12 +344,38 @@ def read_cgroup_v2_counters(child_dir: Path, cg_ver: dict[str, Any]) -> dict[str
     if mem_peak is None:
         missing_fields.append("memory.peak")
 
+    io_accounting_diagnostics: dict[str, Any] = {
+        "scope": "producer_subprocess_tree",
+        "path": str(child_dir),
+        "io_controller_verified": bool(verified and "io" in controllers),
+        "status": "UNAVAILABLE_IO_CONTROLLER" if not (verified and "io" in controllers) else "UNAVAILABLE",
+        "raw_io_stat": None,
+        "device_ids": [],
+        "devices": {},
+        "error": None,
+    }
     if verified and "io" in controllers:
         try:
             io_text = (child_dir / "io.stat").read_text(encoding="utf-8")
-            io_read, io_write = parse_io_stat(io_text)
-        except OSError:
+            io_accounting_diagnostics["raw_io_stat"] = io_text
+            parsed_io = _runtime_parse_io_stat_detailed(
+                io_text,
+                io_controller_verified=True,
+                allow_empty=True,
+            )
+            io_read = int(parsed_io["read_bytes"])
+            io_write = int(parsed_io["write_bytes"])
+            io_accounting_diagnostics.update({
+                "status": parsed_io["status"],
+                "device_ids": parsed_io["device_ids"],
+                "devices": parsed_io["devices"],
+            })
+        except (OSError, ValueError) as exc:
             io_read, io_write = None, None
+            io_accounting_diagnostics.update({
+                "status": "UNAVAILABLE_IO_STAT" if isinstance(exc, OSError) else "MALFORMED_OR_INCOMPLETE_IO_STAT",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
     if io_read is None or io_write is None:
         missing_fields.append("io.stat")
 
@@ -391,6 +407,7 @@ def read_cgroup_v2_counters(child_dir: Path, cg_ver: dict[str, Any]) -> dict[str
         "composite_cost_status": "FORBIDDEN_NO_OVERLAPPING_PEAK_PRICING",
         "trial_io_read_bytes": io_read,
         "trial_io_write_bytes": io_write,
+        "io_accounting_diagnostics": io_accounting_diagnostics,
         "cgroup_memory_events": mem_events,
     }
 

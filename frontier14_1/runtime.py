@@ -355,55 +355,199 @@ def parse_cpu_stat(text: str) -> dict[str, int]:
     return values
 
 
-def parse_io_stat(text: str) -> tuple[int, int]:
-    read_bytes = write_bytes = 0
-    found_device = False
-    found_read = False
-    found_write = False
+_IO_STAT_NUMERIC_KEYS = frozenset({"rbytes", "wbytes", "rios", "wios", "dbytes", "dios"})
+
+
+def parse_io_stat_detailed(
+    text: str,
+    *,
+    io_controller_verified: bool | None = None,
+    allow_empty: bool = False,
+) -> dict[str, Any]:
+    """Parse cgroup v2 io.stat with strict per-device counter validation.
+
+    Distinguishes legitimate zero activity (empty io.stat ONLY when the io
+    controller is verified or allow_empty=True) from unavailable, malformed,
+    or incomplete per-device accounting. Never silently substitutes zero.
+    """
+    if io_controller_verified is False:
+        raise ValueError("io controller is unavailable in cgroup.controllers")
+    read_bytes = 0
+    write_bytes = 0
+    devices: dict[str, dict[str, Any]] = {}
     for line in text.splitlines():
         parts = line.split()
         if not parts:
             continue
-        if len(parts) < 2 or ":" not in parts[0]:
+        dev_id = parts[0]
+        dev_parts = dev_id.split(":")
+        if (
+            len(parts) < 2
+            or len(dev_parts) != 2
+            or not dev_parts[0].isdecimal()
+            or not dev_parts[1].isdecimal()
+        ):
             raise ValueError(f"invalid io.stat device record: {line!r}")
-        found_device = True
-        seen: set[str] = set()
+        if dev_id in devices:
+            raise ValueError(f"duplicate io.stat device record: {dev_id!r}")
+        dev_counters: dict[str, Any] = {}
         for token in parts[1:]:
             key, sep, value = token.partition("=")
-            if not sep:
+            if not sep or not key:
                 raise ValueError(f"invalid io.stat counter: {token!r}")
-            if key in seen:
-                raise ValueError(f"duplicate io.stat counter {key!r}")
-            seen.add(key)
-            if key in ("rbytes", "wbytes"):
+            if key in dev_counters:
+                raise ValueError(f"duplicate io.stat counter {key!r} on device {dev_id!r}")
+            if key in _IO_STAT_NUMERIC_KEYS:
                 if not value.isdecimal():
-                    raise ValueError(f"invalid io.stat byte counter: {token!r}")
-                parsed = int(value)
-                if key == "rbytes":
-                    read_bytes += parsed
-                    found_read = True
-                else:
-                    write_bytes += parsed
-                    found_write = True
-    if not found_device or not found_read or not found_write:
-        raise ValueError("io.stat lacks device, rbytes, or wbytes counters")
-    return read_bytes, write_bytes
+                    raise ValueError(f"invalid io.stat counter value for {dev_id}: {token!r}")
+                dev_counters[key] = int(value)
+            else:
+                dev_counters[key] = int(value) if value.isdecimal() else value
+        if "rbytes" not in dev_counters or "wbytes" not in dev_counters:
+            raise ValueError(
+                f"io.stat device {dev_id!r} lacks required rbytes or wbytes counters"
+            )
+        read_bytes += int(dev_counters["rbytes"])
+        write_bytes += int(dev_counters["wbytes"])
+        devices[dev_id] = dev_counters
+    if not devices:
+        if allow_empty or io_controller_verified is True:
+            return {
+                "status": "LEGITIMATE_ZERO_ACTIVITY",
+                "read_bytes": 0,
+                "write_bytes": 0,
+                "device_ids": [],
+                "devices": {},
+                "raw_text": text,
+            }
+        raise ValueError("io.stat is empty without verified io controller availability")
+    return {
+        "status": "MEASURED",
+        "read_bytes": read_bytes,
+        "write_bytes": write_bytes,
+        "device_ids": sorted(devices.keys()),
+        "devices": devices,
+        "raw_text": text,
+    }
 
 
-def _read_scope(path: Path, prefix: str = "") -> dict[str, int]:
-    cpu = parse_cpu_stat((path / "cpu.stat").read_text(encoding="ascii"))
-    peak_text = (path / "memory.peak").read_text(encoding="ascii").strip()
-    if not peak_text.isdecimal() or int(peak_text) <= 0:
-        raise ValueError(f"invalid memory.peak at {path}: {peak_text!r}")
-    read_bytes, write_bytes = parse_io_stat((path / "io.stat").read_text(encoding="ascii"))
+def parse_io_stat(text: str, *, allow_empty: bool = False) -> tuple[int, int]:
+    parsed = parse_io_stat_detailed(text, allow_empty=allow_empty)
+    return int(parsed["read_bytes"]), int(parsed["write_bytes"])
+
+
+def _read_scope_detailed(
+    path: Path,
+    prefix: str = "",
+    *,
+    scope_name: str | None = None,
+) -> tuple[dict[str, int] | None, dict[str, Any]]:
+    scope = scope_name or ("nested_producer" if prefix else "trial_root")
+    ctrl_path = path / "cgroup.controllers"
+    controllers: list[str] | None = None
+    io_controller_verified: bool | None = None
+    failure_reasons: list[str] = []
+
+    if ctrl_path.exists():
+        try:
+            controllers = sorted(_tokens(ctrl_path))
+            io_controller_verified = "io" in controllers
+        except OSError as exc:
+            io_controller_verified = False
+            failure_reasons.append(f"{scope}:cgroup_controllers_unreadable:{type(exc).__name__}:{exc}")
+
+    io_path = path / "io.stat"
+    io_stat_exists = io_path.exists()
+    raw_io_stat: str | None = None
+    io_status = "UNAVAILABLE"
+    io_read_bytes: int | None = None
+    io_write_bytes: int | None = None
+    device_ids: list[str] = []
+    devices: dict[str, dict[str, Any]] = {}
+
+    if io_controller_verified is False:
+        io_status = "UNAVAILABLE_IO_CONTROLLER"
+        if not failure_reasons:
+            failure_reasons.append(f"{scope}:io_controller_unavailable")
+        if io_stat_exists:
+            try:
+                raw_io_stat = io_path.read_text(encoding="ascii")
+            except OSError:
+                raw_io_stat = None
+    elif not io_stat_exists:
+        io_status = "UNAVAILABLE_IO_STAT_MISSING"
+        failure_reasons.append(f"{scope}:io_stat_missing")
+    else:
+        try:
+            raw_io_stat = io_path.read_text(encoding="ascii")
+        except OSError as exc:
+            io_status = "UNAVAILABLE_IO_STAT_UNREADABLE"
+            failure_reasons.append(f"{scope}:io_stat_unreadable:{type(exc).__name__}:{exc}")
+        else:
+            try:
+                parsed_io = parse_io_stat_detailed(
+                    raw_io_stat,
+                    io_controller_verified=io_controller_verified,
+                    allow_empty=(io_controller_verified is True),
+                )
+                io_status = str(parsed_io["status"])
+                io_read_bytes = int(parsed_io["read_bytes"])
+                io_write_bytes = int(parsed_io["write_bytes"])
+                device_ids = list(parsed_io["device_ids"])
+                devices = dict(parsed_io["devices"])
+            except ValueError as exc:
+                io_status = "MALFORMED_OR_INCOMPLETE_IO_STAT"
+                failure_reasons.append(f"{scope}:io_stat_invalid:{exc}")
+
+    io_snapshot: dict[str, Any] = {
+        "scope": scope,
+        "path": str(path),
+        "controllers": controllers,
+        "io_controller_verified": io_controller_verified,
+        "io_stat_exists": io_stat_exists,
+        "status": io_status,
+        "raw_io_stat": raw_io_stat,
+        "read_bytes": io_read_bytes,
+        "write_bytes": io_write_bytes,
+        "device_ids": device_ids,
+        "devices": devices,
+        "failure_reasons": list(failure_reasons),
+    }
+
+    cpu: dict[str, int] | None = None
+    try:
+        cpu = parse_cpu_stat((path / "cpu.stat").read_text(encoding="ascii"))
+    except Exception as exc:
+        failure_reasons.append(f"{scope}:cpu_stat_invalid:{type(exc).__name__}:{exc}")
+
+    peak_bytes: int | None = None
+    try:
+        peak_text = (path / "memory.peak").read_text(encoding="ascii").strip()
+        if not peak_text.isdecimal() or int(peak_text) <= 0:
+            raise ValueError(f"invalid memory.peak at {path}: {peak_text!r}")
+        peak_bytes = int(peak_text)
+    except Exception as exc:
+        failure_reasons.append(f"{scope}:memory_peak_invalid:{type(exc).__name__}:{exc}")
+
+    io_snapshot["failure_reasons"] = list(failure_reasons)
+    if failure_reasons or cpu is None or peak_bytes is None or io_read_bytes is None or io_write_bytes is None:
+        return None, io_snapshot
     return {
         f"{prefix}cpu_usage_usec": cpu["usage_usec"],
         f"{prefix}cpu_user_usec": cpu["user_usec"],
         f"{prefix}cpu_system_usec": cpu["system_usec"],
-        f"{prefix}memory_peak_bytes": int(peak_text),
-        f"{prefix}io_read_bytes": read_bytes,
-        f"{prefix}io_write_bytes": write_bytes,
-    }
+        f"{prefix}memory_peak_bytes": peak_bytes,
+        f"{prefix}io_read_bytes": io_read_bytes,
+        f"{prefix}io_write_bytes": io_write_bytes,
+    }, io_snapshot
+
+
+def _read_scope(path: Path, prefix: str = "") -> dict[str, int]:
+    metrics, snapshot = _read_scope_detailed(path, prefix)
+    if metrics is None:
+        detail = "; ".join(snapshot.get("failure_reasons") or []) or f"failed reading scope {path}"
+        raise ValueError(detail)
+    return metrics
 
 
 def _read_all_fd(fd: int, max_bytes: int, label: str) -> bytes:
@@ -941,7 +1085,79 @@ def sampling_diagnostics(sampler_receipt: dict[str, Any], interval_ms: int = 25)
     return diagnostics
 
 
-def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt: dict[str, Any], wall_ms: float, interval_ms: int = 25) -> dict[str, Any]:
+def collect_io_accounting(
+    root: Path,
+    producer: Path,
+    *,
+    require_positive_io: bool = False,
+) -> tuple[dict[str, int] | None, dict[str, int] | None, dict[str, Any]]:
+    """Read and reconcile trial-root and nested-producer cgroup scopes and I/O counters."""
+    root_values, root_io = _read_scope_detailed(root, scope_name="trial_root")
+    producer_values, producer_io = _read_scope_detailed(producer, "producer_", scope_name="nested_producer")
+
+    io_failure_reasons: list[str] = []
+    io_failure_reasons.extend(root_io.get("failure_reasons") or [])
+    io_failure_reasons.extend(producer_io.get("failure_reasons") or [])
+
+    if root_io.get("read_bytes") is not None and root_io.get("write_bytes") is not None and producer_io.get("read_bytes") is not None and producer_io.get("write_bytes") is not None:
+        r_read = int(root_io["read_bytes"])
+        r_write = int(root_io["write_bytes"])
+        p_read = int(producer_io["read_bytes"])
+        p_write = int(producer_io["write_bytes"])
+        if p_read > r_read:
+            io_failure_reasons.append(
+                f"producer_io_read_exceeds_trial_root:{p_read}>{r_read}"
+            )
+        if p_write > r_write:
+            io_failure_reasons.append(
+                f"producer_io_write_exceeds_trial_root:{p_write}>{r_write}"
+            )
+        root_devices = root_io.get("devices") or {}
+        producer_devices = producer_io.get("devices") or {}
+        for dev_id, p_dev in sorted(producer_devices.items()):
+            r_dev = root_devices.get(dev_id)
+            if r_dev is None:
+                io_failure_reasons.append(f"producer_io_device_missing_from_trial_root:{dev_id}")
+                continue
+            if int(p_dev["rbytes"]) > int(r_dev["rbytes"]):
+                io_failure_reasons.append(
+                    f"producer_device_io_read_exceeds_trial_root:{dev_id}:{p_dev['rbytes']}>{r_dev['rbytes']}"
+                )
+            if int(p_dev["wbytes"]) > int(r_dev["wbytes"]):
+                io_failure_reasons.append(
+                    f"producer_device_io_write_exceeds_trial_root:{dev_id}:{p_dev['wbytes']}>{r_dev['wbytes']}"
+                )
+        if require_positive_io:
+            if r_read <= 0:
+                io_failure_reasons.append("trial_root_io_read_not_positive")
+            if r_write <= 0:
+                io_failure_reasons.append("trial_root_io_write_not_positive")
+            if p_read <= 0:
+                io_failure_reasons.append("producer_io_read_not_positive")
+            if p_write <= 0:
+                io_failure_reasons.append("producer_io_write_not_positive")
+            if not root_io.get("device_ids") or not producer_io.get("device_ids"):
+                io_failure_reasons.append("io_device_identities_missing_for_positive_control")
+
+    io_accounting: dict[str, Any] = {
+        "require_positive_io": bool(require_positive_io),
+        "reconciled": len(io_failure_reasons) == 0,
+        "failure_reasons": list(io_failure_reasons),
+        "trial_root": root_io,
+        "nested_producer": producer_io,
+    }
+    return root_values, producer_values, io_accounting
+
+
+def collect_hierarchical_accounting(
+    root: Path,
+    producer: Path,
+    sampler_receipt: dict[str, Any],
+    wall_ms: float,
+    interval_ms: int = 25,
+    *,
+    require_positive_io: bool = False,
+) -> dict[str, Any]:
     diagnostics = sampling_diagnostics(sampler_receipt, interval_ms)
     if not diagnostics["valid"]:
         detail = "; ".join(diagnostics["failure_reasons"]) or "sampling_metrics_invalid"
@@ -954,8 +1170,20 @@ def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt:
         diagnostics["reported_wall_duration_ms"] = wall_ms
         diagnostics["valid"] = False
         raise SamplingAccountingError("sampler wall interval does not reconcile with the recorded measurement", diagnostics)
-    root_values = _read_scope(root)
-    producer_values = _read_scope(producer, "producer_")
+
+    root_values, producer_values, io_accounting = collect_io_accounting(
+        root,
+        producer,
+        require_positive_io=require_positive_io,
+    )
+    io_failure_reasons = list(io_accounting.get("failure_reasons") or [])
+    diagnostics["io_accounting"] = io_accounting
+    if io_failure_reasons or root_values is None or producer_values is None:
+        diagnostics["failure_reasons"].extend(io_failure_reasons)
+        diagnostics["valid"] = False
+        detail = "; ".join(io_failure_reasons) or "hierarchical_scope_accounting_failed"
+        raise SamplingAccountingError(detail, diagnostics)
+
     root_values.update({
         "memory_residency_mib_s": diagnostics["root_memory_residency_mib_s"],
         "memory_sample_coverage_ratio": diagnostics["root_memory_sample_coverage_ratio"],
@@ -971,6 +1199,7 @@ def collect_hierarchical_accounting(root: Path, producer: Path, sampler_receipt:
         "hierarchy_verified": True,
         "trial_root": root_values,
         "nested_producer": producer_values,
+        "io_accounting": io_accounting,
         "sampling_diagnostics": diagnostics,
         "observer_provenance": diagnostics.get("observer_provenance"),
         "scope_disclosure": "Cgroup resource counters cover the trial-root/producer hierarchy from verified placement through the final sample. Observer overhead includes initial/final cgroup reads, containment checks, and active sampling bookkeeping; observer wall duration spans the same actual interval and is not padded. Runner clone, cgroup setup/placement, independent host verification, and cgroup removal remain outside the cgroup. Outer end-to-end wall is measured separately; full lifecycle resource economics are not qualified.",

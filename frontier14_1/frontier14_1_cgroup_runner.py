@@ -78,19 +78,9 @@ def parse_cpu_stat(text: str) -> Dict[str, int]:
     return out
 
 
-def parse_io_stat(text: str) -> Tuple[int, int]:
-    rbytes = 0
-    wbytes = 0
-    for line in text.splitlines():
-        for token in line.strip().split()[1:]:
-            if "=" not in token:
-                continue
-            k, v = token.split("=", 1)
-            if k == "rbytes":
-                rbytes += int(v)
-            elif k == "wbytes":
-                wbytes += int(v)
-    return rbytes, wbytes
+def parse_io_stat(text: str, *, allow_empty: bool = False) -> Tuple[int, int]:
+    import runtime as _runtime
+    return _runtime.parse_io_stat(text, allow_empty=allow_empty)
 
 
 def compute_memory_residency_mib_s(
@@ -299,6 +289,12 @@ def validate_trial_receipt(
 
     if float(producer["producer_memory_peak_bytes"]) > float(trial["memory_peak_bytes"]):
         errors.append("producer_memory_peak_exceeds_trial_root_peak")
+
+    if float(producer["producer_io_read_bytes"]) > float(trial["io_read_bytes"]):
+        errors.append("producer_io_read_exceeds_trial_root_io_read")
+
+    if float(producer["producer_io_write_bytes"]) > float(trial["io_write_bytes"]):
+        errors.append("producer_io_write_exceeds_trial_root_io_write")
 
     # CPU user + system reconciliation with usage_usec
     tol_ratio = float(inv["cpu_user_plus_system_reconciliation_tolerance_ratio"])

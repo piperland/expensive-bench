@@ -890,5 +890,332 @@ class Frontier141ContractTests(unittest.TestCase):
         self.assertTrue(callable(mod.run_synthetic_320pid_cohort))
 
 
+
+    def test_24_io_stat_strict_per_device_and_legitimate_zero_distinction(self):
+        """v4: distinguish legitimate zero I/O from unavailable/malformed/incomplete per-device accounting."""
+        # 1. Legitimate empty io.stat allowed ONLY when io controller is verified
+        parsed_zero = runtime.parse_io_stat_detailed("", io_controller_verified=True, allow_empty=True)
+        self.assertEqual(parsed_zero["status"], "LEGITIMATE_ZERO_ACTIVITY")
+        self.assertEqual((parsed_zero["read_bytes"], parsed_zero["write_bytes"]), (0, 0))
+        self.assertEqual(parsed_zero["device_ids"], [])
+
+        # 2. Empty io.stat without verified io controller fails closed (no silent zero substitution)
+        with self.assertRaises(ValueError):
+            runtime.parse_io_stat("")
+        with self.assertRaises(ValueError):
+            runtime.parse_io_stat_detailed("", io_controller_verified=False, allow_empty=True)
+
+        # 3. Per-device strictness: split partial counters across devices, bare device lines, duplicates, bad values
+        bad_payloads = [
+            "8:0 rbytes=10\n259:0 wbytes=20\n",
+            "259:13 \n",
+            "8:0 rbytes=10 wbytes=20\n8:0 rbytes=30 wbytes=40\n",
+            "8:0 rbytes=10 wbytes=20 rbytes=5\n",
+            "8:0 rbytes=abc wbytes=20\n",
+            "8:0 rbytes=10 wbytes=-1\n",
+            "notadevice rbytes=10 wbytes=20\n",
+            "8:a rbytes=10 wbytes=20\n",
+        ]
+        for bad in bad_payloads:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                runtime.parse_io_stat(bad)
+            with self.assertRaises(ValueError, msg=f"cgroup_runner expected rejection for {bad!r}"):
+                runner.parse_io_stat(bad)
+
+        # 4. Scope reader distinguishes verified empty io.stat vs missing io controller vs missing io.stat
+        with tempfile.TemporaryDirectory() as td:
+            scope = Path(td) / "scope"
+            scope.mkdir()
+            (scope / "cpu.stat").write_text("usage_usec 100\nuser_usec 60\nsystem_usec 40\n", encoding="ascii")
+            (scope / "memory.peak").write_text("8192\n", encoding="ascii")
+            (scope / "cgroup.controllers").write_text("cpu memory io\n", encoding="ascii")
+            (scope / "io.stat").write_text("", encoding="ascii")
+            metrics, snap = runtime._read_scope_detailed(scope)
+            self.assertIsNotNone(metrics)
+            self.assertEqual(snap["status"], "LEGITIMATE_ZERO_ACTIVITY")
+            self.assertEqual(metrics["io_read_bytes"], 0)
+            self.assertEqual(metrics["io_write_bytes"], 0)
+
+            # Missing io controller in cgroup.controllers must fail closed
+            (scope / "cgroup.controllers").write_text("cpu memory\n", encoding="ascii")
+            metrics_no_ctrl, snap_no_ctrl = runtime._read_scope_detailed(scope)
+            self.assertIsNone(metrics_no_ctrl)
+            self.assertEqual(snap_no_ctrl["status"], "UNAVAILABLE_IO_CONTROLLER")
+            self.assertIsNone(snap_no_ctrl["read_bytes"])
+
+            # Missing cgroup.controllers with empty io.stat must fail closed
+            (scope / "cgroup.controllers").unlink()
+            metrics_unverified, snap_unverified = runtime._read_scope_detailed(scope)
+            self.assertIsNone(metrics_unverified)
+            self.assertEqual(snap_unverified["status"], "MALFORMED_OR_INCOMPLETE_IO_STAT")
+
+            # Missing io.stat file must fail closed
+            (scope / "cgroup.controllers").write_text("cpu memory io\n", encoding="ascii")
+            (scope / "io.stat").unlink()
+            metrics_missing, snap_missing = runtime._read_scope_detailed(scope)
+            self.assertIsNone(metrics_missing)
+            self.assertEqual(snap_missing["status"], "UNAVAILABLE_IO_STAT_MISSING")
+
+        # 5. Downstream runner.py::read_cgroup_v2_counters must never silently substitute zero on malformed io.stat
+        repo_root = Path(__file__).resolve().parents[1]
+        runner_path = repo_root / "frontier13-calc-repo" / "runner.py"
+        spec = importlib.util.spec_from_file_location("frontier13_runner_io_test", runner_path)
+        prod_runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prod_runner)
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            (cdir / "cpu.stat").write_text("usage_usec 100\nuser_usec 60\nsystem_usec 40\n", encoding="ascii")
+            (cdir / "memory.peak").write_text("8192\n", encoding="ascii")
+            (cdir / "memory.events").write_text("oom 0\noom_kill 0\n", encoding="ascii")
+            (cdir / "io.stat").write_text("8:0 rios=1 wios=2\n", encoding="ascii")
+            res = prod_runner.read_cgroup_v2_counters(cdir, {"verified": True, "child_controllers": ["cpu", "memory", "io"]})
+            self.assertFalse(res["accounting_complete"])
+            self.assertIsNone(res["trial_io_read_bytes"])
+            self.assertIsNone(res["trial_io_write_bytes"])
+            self.assertIn("io.stat", res["missing_fields"])
+            self.assertEqual(res["io_accounting_diagnostics"]["status"], "MALFORMED_OR_INCOMPLETE_IO_STAT")
+
+    def test_25_hierarchical_io_reconciliation_and_raw_snapshot_preservation(self):
+        """v4: enforce aggregate + per-device hierarchical I/O reconciliation and preserve raw snapshots on failure."""
+        def _run_collect(root_io_text: str, prod_io_text: str, *, require_positive_io: bool = False):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                root = base / "trial"
+                producer = root / "producer"
+                producer.mkdir(parents=True)
+                for p, io_txt in ((root, root_io_text), (producer, prod_io_text)):
+                    (p / "cgroup.controllers").write_text("cpu memory io\n", encoding="ascii")
+                    (p / "cpu.stat").write_text("usage_usec 200\nuser_usec 120\nsystem_usec 80\n", encoding="ascii")
+                    (p / "memory.peak").write_text("16384\n", encoding="ascii")
+                    (p / "io.stat").write_text(io_txt, encoding="ascii")
+                samples = [(0.0, 4096), (0.5, 4096), (1.0, 4096)]
+                receipt = {
+                    "trial_start_monotonic_s": 0.0,
+                    "trial_end_monotonic_s": 1.0,
+                    "observer_start_monotonic_s": 0.0,
+                    "observer_end_monotonic_s": 1.0,
+                    "root_samples": samples,
+                    "producer_samples": samples,
+                    "sampling_overhead_ms": 5.0,
+                    "observed_pids": [101],
+                    "placement_observations": 3,
+                    "escaped_pids": [],
+                    "errors": [],
+                }
+                return runtime.collect_hierarchical_accounting(
+                    root, producer, receipt, 1000.0, interval_ms=500, require_positive_io=require_positive_io
+                )
+
+        # Aggregate pass
+        ok = _run_collect("8:0 rbytes=200 wbytes=400\n", "8:0 rbytes=150 wbytes=400\n", require_positive_io=True)
+        self.assertTrue(ok["io_accounting"]["reconciled"])
+        self.assertEqual(ok["io_accounting"]["trial_root"]["device_ids"], ["8:0"])
+        self.assertEqual(ok["io_accounting"]["nested_producer"]["raw_io_stat"], "8:0 rbytes=150 wbytes=400\n")
+
+        # Per-device violation even though aggregate producer (150) <= root (200)
+        with self.assertRaises(runtime.SamplingAccountingError) as ctx:
+            _run_collect(
+                "8:0 rbytes=100 wbytes=100\n259:0 rbytes=100 wbytes=100\n",
+                "8:0 rbytes=150 wbytes=50\n259:0 rbytes=0 wbytes=0\n",
+            )
+        io_diag = ctx.exception.diagnostics["io_accounting"]
+        self.assertFalse(io_diag["reconciled"])
+        self.assertTrue(any("producer_device_io_read_exceeds_trial_root:8:0" in r for r in io_diag["failure_reasons"]))
+        self.assertIn("8:0 rbytes=100", io_diag["trial_root"]["raw_io_stat"])
+        self.assertIn("8:0 rbytes=150", io_diag["nested_producer"]["raw_io_stat"])
+
+        # Producer device missing from trial root
+        with self.assertRaises(runtime.SamplingAccountingError) as ctx2:
+            _run_collect("8:0 rbytes=500 wbytes=500\n", "259:1 rbytes=10 wbytes=10\n")
+        self.assertTrue(any("producer_io_device_missing_from_trial_root:259:1" in r for r in ctx2.exception.diagnostics["io_accounting"]["failure_reasons"]))
+
+        # Positive-control mode rejects legitimate zero activity
+        with self.assertRaises(runtime.SamplingAccountingError) as ctx3:
+            _run_collect("", "", require_positive_io=True)
+        reasons3 = ctx3.exception.diagnostics["io_accounting"]["failure_reasons"]
+        self.assertIn("trial_root_io_read_not_positive", reasons3)
+        self.assertIn("producer_io_write_not_positive", reasons3)
+
+        # frontier14_1_cgroup_runner.validate_trial_receipt also enforces producer_io <= trial_root_io
+        r_bad = make_valid_receipt()
+        r_bad["cgroup_v2"]["nested_producer"]["producer_io_write_bytes"] = r_bad["cgroup_v2"]["trial_root"]["io_write_bytes"] + 1
+        val = runner.validate_trial_receipt(r_bad, self.contract)
+        self.assertFalse(val.qualified)
+        self.assertIn("producer_io_write_exceeds_trial_root_io_write", val.errors)
+
+    def test_26_positive_control_io_command_and_filesystem_attribution(self):
+        """v4: positive-control I/O command performs verified write+read on actual filesystem and cleans up."""
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            fs_info = cgroup_preflight.describe_filesystem(work_dir)
+            self.assertRegex(fs_info["st_dev"], r"^\d+:\d+$")
+            target = work_dir / "probe.bin"
+            cmd = cgroup_preflight._io_positive_control_command(target, size_bytes=65536)
+            completed = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse(target.exists(), "temporary positive-control file must be cleaned up")
+            marker = "frontier-xiv1-io-positive-control:"
+            line = next((l for l in completed.stdout.splitlines() if l.startswith(marker)), None)
+            self.assertIsNotNone(line, completed.stdout)
+            payload = json.loads(line[len(marker):])
+            self.assertTrue(payload["sha256_verified"], payload)
+            self.assertEqual(payload["bytes_written"], 65536)
+            self.assertEqual(payload["bytes_read"], 65536)
+            self.assertIn(payload["io_method"], ("o_direct", "fsync_fadvise_dontneed"))
+
+    def test_27_preflight_orchestration_separates_cpu_memory_and_io_positive_control(self):
+        """v4: complete cgroup_preflight.main() passes pure-CPU cohorts with empty io.stat and enforces positive-control I/O."""
+        if os.name != "posix":
+            self.skipTest("POSIX required")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cg_root = base / "cgroup"
+            parent = cg_root / "frontier11"
+            parent.mkdir(parents=True)
+            (parent / "cgroup.controllers").write_text("cpu memory io\n", encoding="ascii")
+            (parent / "cgroup.subtree_control").write_text("cpu memory io\n", encoding="ascii")
+            out_json = base / "out" / "preflight.json"
+
+            def fake_prepare(p: Path, trial_id: str):
+                root = p / trial_id
+                prod = root / "producer"
+                prod.mkdir(parents=True)
+                for node in (root, prod):
+                    (node / "cgroup.controllers").write_text("cpu memory io\n", encoding="ascii")
+                    (node / "cgroup.subtree_control").write_text("cpu memory io\n", encoding="ascii")
+                    (node / "cgroup.procs").write_text("", encoding="ascii")
+                    (node / "memory.current").write_text("8192\n", encoding="ascii")
+                    (node / "memory.peak").write_text("16384\n", encoding="ascii")
+                    (node / "cpu.stat").write_text("usage_usec 250000\nuser_usec 200000\nsystem_usec 50000\n", encoding="ascii")
+                    # Pure-CPU cohorts have legitimately empty io.stat; positive-control gets genuine block I/O
+                    if "io_positive_control" in trial_id:
+                        (node / "io.stat").write_text("252:16 rbytes=65536 wbytes=65536 rios=2 wios=2\n", encoding="ascii")
+                    else:
+                        (node / "io.stat").write_text("", encoding="ascii")
+                return {
+                    "hierarchy_verified": True,
+                    "parent_path": str(p),
+                    "trial_root_path": str(root),
+                    "producer_path": str(prod),
+                    "parent_controllers": ["cpu", "io", "memory"],
+                    "parent_subtree_control": ["cpu", "io", "memory"],
+                    "trial_root_controllers": ["cpu", "io", "memory"],
+                    "trial_root_subtree_control": ["cpu", "io", "memory"],
+                    "producer_controllers": ["cpu", "io", "memory"],
+                    "required_controllers": ["cpu", "memory", "io"],
+                }
+
+            def fake_cleanup(root: Path, prod: Path):
+                import shutil as _shutil
+                _shutil.rmtree(root, ignore_errors=True)
+                return {"producer_removed": True, "trial_root_removed": True, "errors": []}
+
+            def fake_run_in_cgroup(cmd, env, cg_dir, timeout_s=30, hierarchy_sampler=None, **_kw):
+                completed = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout_s, check=False)
+                samples = [(i * 0.025, 8192) for i in range(49)]
+                receipt = {
+                    "trial_start_monotonic_s": 0.0,
+                    "trial_end_monotonic_s": 1.2,
+                    "observer_start_monotonic_s": 0.0,
+                    "observer_end_monotonic_s": 1.2,
+                    "root_samples": samples,
+                    "producer_samples": samples,
+                    "root_sample_count": len(samples),
+                    "producer_sample_count": len(samples),
+                    "sample_count": len(samples),
+                    "sampling_overhead_ms": 6.0,
+                    "overhead_components_ms": {"cgroup_reads": 1.0, "process_containment_checks": 5.0, "sampling_control_and_bookkeeping": 0.0},
+                    "observer_backend": "native_c_session_cached",
+                    "observer_provenance": runtime.native_observer_provenance(),
+                    "observer_stats": {"dir_entries_scanned": 10, "stat_files_read": 2, "cache_hits": 8, "cache_evictions": 0, "cgroup_files_read": 2, "full_scans": 2},
+                    "observed_pids": [os.getpid()],
+                    "placement_observations": 3,
+                    "escaped_pids": [],
+                    "errors": [],
+                }
+                receipt["sampling_diagnostics"] = runtime.sampling_diagnostics(receipt, 25)
+                return (
+                    completed.returncode,
+                    False,
+                    completed.stdout,
+                    completed.stderr,
+                    1200.0,
+                    {"cleanup_confirmed": True, "hierarchical_sampler_receipt": receipt},
+                    {"placed": True, "proc_cgroup_match": True},
+                )
+
+            fast_cohorts = (
+                {"name": "short_integration", "work_units": 4, "performance_gate": False, "minimum_observer_wall_ms": 0},
+                {"name": "medium_fixed_work", "work_units": 8, "performance_gate": True, "minimum_observer_wall_ms": 250},
+                {"name": "long_fixed_work", "work_units": 16, "performance_gate": True, "minimum_observer_wall_ms": 1000},
+            )
+            import contextlib, io as _io
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf), \
+                 patch.object(runtime, "CGROUP_ROOT", cg_root), \
+                 patch.object(cgroup_preflight, "COHORTS", fast_cohorts), \
+                 patch.object(cgroup_preflight, "IO_POSITIVE_CONTROL_BYTES", 65536), \
+                 patch.object(cgroup_preflight, "prepare_trial_hierarchy", side_effect=fake_prepare), \
+                 patch.object(cgroup_preflight, "cleanup_hierarchy", side_effect=fake_cleanup), \
+                 patch.object(cgroup_preflight.production_runner, "_run_in_cgroup", side_effect=fake_run_in_cgroup), \
+                 patch.object(sys, "argv", ["cgroup_preflight.py", "--parent", str(parent), "--output", str(out_json)]):
+                rc = cgroup_preflight.main()
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["qualification"], "PRETRIAL_CGROUP_CALIBRATION_AND_IO_POSITIVE_CONTROL_PASS")
+            self.assertEqual(len(report["cohorts"]), 3)
+            self.assertEqual(report["cohorts"][1]["io_accounting"]["trial_root"]["status"], "LEGITIMATE_ZERO_ACTIVITY")
+            self.assertEqual(report["io_positive_control"]["status"], "PASS")
+            self.assertEqual(report["io_positive_control"]["io_accounting"]["trial_root"]["status"], "MEASURED")
+            self.assertEqual(report["io_positive_control"]["io_accounting"]["trial_root"]["read_bytes"], 65536)
+
+            # Negative check: positive-control I/O MUST fail closed when io.stat stays empty (zero activity)
+            def fake_prepare_empty_io(parent_path, trial_name):
+                res = fake_prepare(parent_path, trial_name)
+                (Path(res["trial_root_path"]) / "io.stat").write_text("", encoding="utf-8")
+                (Path(res["producer_path"]) / "io.stat").write_text("", encoding="utf-8")
+                return res
+
+            out_fail = out_json.parent / "preflight_fail.json"
+            buf_fail = _io.StringIO()
+            with contextlib.redirect_stdout(buf_fail), \
+                 patch.object(runtime, "CGROUP_ROOT", cg_root), \
+                 patch.object(cgroup_preflight, "COHORTS", fast_cohorts), \
+                 patch.object(cgroup_preflight, "IO_POSITIVE_CONTROL_BYTES", 65536), \
+                 patch.object(cgroup_preflight, "prepare_trial_hierarchy", side_effect=fake_prepare_empty_io), \
+                 patch.object(cgroup_preflight, "cleanup_hierarchy", side_effect=fake_cleanup), \
+                 patch.object(cgroup_preflight.production_runner, "_run_in_cgroup", side_effect=fake_run_in_cgroup), \
+                 patch.object(sys, "argv", ["cgroup_preflight.py", "--parent", str(parent), "--output", str(out_fail)]):
+                rc_fail = cgroup_preflight.main()
+            self.assertEqual(rc_fail, 1)
+            report_fail = json.loads(out_fail.read_text(encoding="utf-8"))
+            self.assertEqual(report_fail["status"], "FAILED")
+            self.assertEqual(report_fail["io_positive_control"]["status"], "FAILED")
+            self.assertTrue(report_fail["io_positive_control"]["failure_reasons"])
+
+    def test_28_downstream_three_arm_contract_accepts_measured_xiv1_memory_residency(self):
+        """v4: downstream three_arm_contract accepts measured Frontier XIV.1 trapezoid memory residency when verified."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        import test_frontier13
+        import three_arm_contract
+
+        bundle = test_frontier13.make_bundle("stage1")
+        for trial in bundle["trials"]:
+            trial["cgroup_v2"] = make_valid_receipt()["cgroup_v2"]
+            ps = trial["lifecycle_accounting"]["producer_subprocess_tree"]
+            ps["memory_residency_byte_seconds"] = 1390.0 * 1024 * 1024
+            ps["memory_residency_status"] = "MEASURED_CGROUP_V2_MEMORY_CURRENT_TRAPEZOID"
+        ok = three_arm_contract.validate_three_arm_bundle(bundle)
+        self.assertTrue(ok["valid"], ok["errors"])
+
+        # Claiming measured trapezoid without verified cgroup_v2 must fail closed
+        bad_bundle = copy.deepcopy(bundle)
+        del bad_bundle["trials"][0]["cgroup_v2"]
+        bad = three_arm_contract.validate_three_arm_bundle(bad_bundle)
+        self.assertFalse(bad["valid"])
+        self.assertTrue(any("measured trapezoid" in e for e in bad["errors"]), bad["errors"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

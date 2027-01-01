@@ -261,13 +261,26 @@ def _validate_measurement_status(trial: dict[str, Any], tid: str, errors: list[s
     required_statuses = {
         "phase_accounting": phase.get("status"),
         "outer_preparation_and_clone.memory": (lifecycle.get("outer_preparation_and_clone") or {}).get("memory_status"),
-        "producer_subprocess_tree.memory_residency": (lifecycle.get("producer_subprocess_tree") or {}).get("memory_residency_status"),
         "outer_independent_verification.io": (lifecycle.get("outer_independent_verification") or {}).get("io_status"),
         "outer_teardown_and_cleanup.io": (lifecycle.get("outer_teardown_and_cleanup") or {}).get("io_status"),
     }
     for field, status in required_statuses.items():
         if not isinstance(status, str) or not status.startswith(("UNMEASURED_", "UNAVAILABLE_")):
             errors.append(f"{tid}: {field} must state why measurement is unavailable, got {status!r}")
+    producer_tree = lifecycle.get("producer_subprocess_tree") or {}
+    mem_res_status = producer_tree.get("memory_residency_status")
+    mem_res_bytes = producer_tree.get("memory_residency_byte_seconds")
+    cg_v2 = trial.get("cgroup_v2")
+    if mem_res_status == "MEASURED_CGROUP_V2_MEMORY_CURRENT_TRAPEZOID":
+        if not (_is_finite_nonneg(mem_res_bytes) and isinstance(cg_v2, dict) and cg_v2.get("hierarchy_verified") is True):
+            errors.append(
+                f"{tid}: producer_subprocess_tree.memory_residency_status claims measured trapezoid "
+                "without verified hierarchical cgroup_v2 residency"
+            )
+    elif not isinstance(mem_res_status, str) or not mem_res_status.startswith(("UNMEASURED_", "UNAVAILABLE_")):
+        errors.append(
+            f"{tid}: producer_subprocess_tree.memory_residency must state why measurement is unavailable, got {mem_res_status!r}"
+        )
 
     timing = trial.get("timing") or {}
     scope_names = (
