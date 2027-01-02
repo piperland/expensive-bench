@@ -126,179 +126,54 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p assets frontier13-evidence/artifacts
-          python3 frontier13-calc-repo/orchestration.py fetch-release \
-            --output frontier13-evidence/artifacts/xiii-release.json
+          python3 frontier13-calc-repo/orchestration.py fetch-release             --role candidate             --output frontier13-evidence/artifacts/xiv1-release.json
+          python3 frontier13-calc-repo/orchestration.py fetch-release             --role baseline             --output frontier13-evidence/artifacts/xiii1-baseline-release.json
           python3 frontier7-c9398b3f/handoff.py qualification inputs
           mkdir -p inputs/original inputs/optimized inputs/diagnostic-baseline
-          python3 bench/fetch.py --out assets --version v1.18.0 \
-            --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188 \
-            --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4 \
-            --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd \
-            | tee frontier13-evidence/artifacts/firecracker-and-kernel.json
+          python3 bench/fetch.py --out assets --version v1.18.0             --kernel-key firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.1.188             --kernel-sha 008430db18218583a9aea5293711a92a1b0242754e8590c6afaed11bfe77f5d4             --firecracker-sha 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd             | tee frontier13-evidence/artifacts/firecracker-and-kernel.json
 
           printf '%s  %s\n' e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2 inputs/vmlinux | sha256sum -c -
           test "$(stat -c %s inputs/vmlinux)" -gt 0
-          curl --proto '=https' --fail --location --max-time 90 --max-filesize 134217728 \
-            https://github.com/piperland/expensive-bench/releases/download/qualification-xii.1-1d9a990e/coding_agent_eval \
-            --output inputs/original/coding_agent_eval
-          printf '%s  %s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17 inputs/original/coding_agent_eval | sha256sum -c -
-          test "$(stat -c %s inputs/original/coding_agent_eval)" = 969232
-          python3 frontier13-calc-repo/orchestration.py download-asset \
-            --metadata frontier13-evidence/artifacts/xiii-release.json \
-            --sha256 e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6 \
-            --size 1260648 --output inputs/optimized/coding_agent_eval \
-            | tee frontier13-evidence/artifacts/optimized-asset-download.txt
-          python3 frontier13-calc-repo/orchestration.py download-asset \
-            --metadata frontier13-evidence/artifacts/xiii-release.json \
-            --sha256 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd \
-            --size 1003960 --output inputs/diagnostic-baseline/coding_agent_eval \
-            | tee frontier13-evidence/artifacts/diagnostic-asset-download.txt
+
+          # Primary A: Frontier XIII.1 (dab86576) GNU coding_agent_eval from qualification-xiii.1-dab86576
+          python3 frontier13-calc-repo/orchestration.py download-asset             --role baseline             --metadata frontier13-evidence/artifacts/xiii1-baseline-release.json             --sha256 e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6             --size 1260648 --output inputs/original/coding_agent_eval             | tee frontier13-evidence/artifacts/original-asset-download.txt
+
+          # Primary B: Frontier XIV.1 (42bbc398) GNU coding_agent_eval from qualification-xiv.1-42bbc398
+          python3 frontier13-calc-repo/orchestration.py download-asset             --role candidate             --metadata frontier13-evidence/artifacts/xiv1-release.json             --sha256 f8effd2b4087d01991e272d9537540bc66cba38fbe22df52d7cc2b73833d3002             --size 1259232 --output inputs/optimized/coding_agent_eval             | tee frontier13-evidence/artifacts/optimized-asset-download.txt
+
+          # Diagnostic profiling baseline (3e2f8fff) from qualification-xiii.1-dab86576
+          python3 frontier13-calc-repo/orchestration.py download-asset             --role baseline             --metadata frontier13-evidence/artifacts/xiii1-baseline-release.json             --sha256 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd             --size 1003960 --output inputs/diagnostic-baseline/coding_agent_eval             | tee frontier13-evidence/artifacts/diagnostic-asset-download.txt
+
           chmod 0755 inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval
-          python3 frontier13-calc-repo/orchestration.py verify-linkage \
-            --binary inputs/original/coding_agent_eval --target x86_64-unknown-linux-gnu \
-            | tee frontier13-evidence/artifacts/original-linkage.json
-          python3 frontier13-calc-repo/orchestration.py verify-linkage \
-            --binary inputs/optimized/coding_agent_eval --target x86_64-unknown-linux-gnu \
-            | tee frontier13-evidence/artifacts/optimized-linkage.json
-          python3 frontier13-calc-repo/orchestration.py verify-linkage \
-            --binary inputs/diagnostic-baseline/coding_agent_eval --target x86_64-unknown-linux-gnu \
-            | tee frontier13-evidence/artifacts/diagnostic-baseline-linkage.json
+          python3 frontier13-calc-repo/orchestration.py verify-linkage             --binary inputs/original/coding_agent_eval --target x86_64-unknown-linux-gnu             | tee frontier13-evidence/artifacts/original-linkage.json
+          python3 frontier13-calc-repo/orchestration.py verify-linkage             --binary inputs/optimized/coding_agent_eval --target x86_64-unknown-linux-gnu             | tee frontier13-evidence/artifacts/optimized-linkage.json
+          python3 frontier13-calc-repo/orchestration.py verify-linkage             --binary inputs/diagnostic-baseline/coding_agent_eval --target x86_64-unknown-linux-gnu             | tee frontier13-evidence/artifacts/diagnostic-baseline-linkage.json
           {
-            printf 'primary_A_release=qualification-xii.1-1d9a990e/coding_agent_eval\n'
-            printf 'primary_A_sha256=%s\n' 39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17
+            printf 'study_frontier=XIV.1\n'
+            printf 'primary_A_release=qualification-xiii.1-dab86576/coding_agent_eval-optimized\n'
+            printf 'primary_A_commit=dab8657660b73e9d647eea1b1bff23207baa7531\n'
+            printf 'primary_A_sha256=%s\n' e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6
             printf 'primary_A_size_bytes=%s\n' "$(stat -c %s inputs/original/coding_agent_eval)"
-            printf 'primary_B_release=qualification-xiii.1-dab86576\n'
-            printf 'primary_B_sha256=%s\n' e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6
+            printf 'primary_B_release=qualification-xiv.1-42bbc398/coding_agent_eval\n'
+            printf 'primary_B_commit=42bbc398ce147a800e6d11cb8216f8002b27b0a1\n'
+            printf 'primary_B_tree=476ee27580881b3cc102b3e76840829826daaea8\n'
+            printf 'primary_B_sha256=%s\n' f8effd2b4087d01991e272d9537540bc66cba38fbe22df52d7cc2b73833d3002
             printf 'primary_B_size_bytes=%s\n' "$(stat -c %s inputs/optimized/coding_agent_eval)"
-            printf 'diagnostic_profile_baseline_release=qualification-xiii.1-dab86576\n'
+            printf 'primary_C_firecracker_version=v1.18.0\n'
+            printf 'primary_C_firecracker_sha256=%s\n' b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba
+            printf 'diagnostic_profile_baseline_release=qualification-xiii.1-dab86576/coding_agent_eval-profiling-only\n'
             printf 'diagnostic_profile_baseline_sha256=%s\n' 72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd
             printf 'diagnostic_profile_baseline_size_bytes=%s\n' "$(stat -c %s inputs/diagnostic-baseline/coding_agent_eval)"
           } | tee frontier13-evidence/artifacts/arm-identities.txt
-          sha256sum inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval \
-            | tee frontier13-evidence/artifacts/arm-binary-sha256.txt
+          sha256sum inputs/original/coding_agent_eval inputs/optimized/coding_agent_eval inputs/diagnostic-baseline/coding_agent_eval             | tee frontier13-evidence/artifacts/arm-binary-sha256.txt
 
-          python3 frontier13-calc-repo/orchestration.py download-asset \
-            --metadata frontier13-evidence/artifacts/xiii-release.json \
-            --sha256 94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c \
-            --size 2937805 --output frontier13-evidence/artifacts/qualification-gnu.tar.gz \
-            | tee frontier13-evidence/artifacts/qualification-gnu-download.txt
-          python3 frontier13-calc-repo/orchestration.py download-asset \
-            --metadata frontier13-evidence/artifacts/xiii-release.json \
-            --sha256 5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092 \
-            --size 3205268 --output frontier13-evidence/artifacts/qualification-musl.tar.gz \
-            | tee frontier13-evidence/artifacts/qualification-musl-download.txt
+          # Frontier XIV.1 GNU & musl core hardware qualification archives from qualification-xiv.1-42bbc398
+          python3 frontier13-calc-repo/orchestration.py download-asset             --role candidate             --metadata frontier13-evidence/artifacts/xiv1-release.json             --sha256 3122a884bbde04dbfb400f8edaf592b5671220119d6c1f956c7cd6e34d500154             --size 2941513 --output frontier13-evidence/artifacts/qualification-gnu.tar.gz             | tee frontier13-evidence/artifacts/qualification-gnu-download.txt
+          python3 frontier13-calc-repo/orchestration.py download-asset             --role candidate             --metadata frontier13-evidence/artifacts/xiv1-release.json             --sha256 5d82b104b17e3151226b704be2ee852d3987c87b3f346e084c47e4fb90c2d254             --size 3208230 --output frontier13-evidence/artifacts/qualification-musl.tar.gz             | tee frontier13-evidence/artifacts/qualification-musl-download.txt
 
-          extract_qualification_archive() {
-            local archive="$1"
-            local expected_sha="$2"
-            local target="$3"
-            local destination="$4"
-            python3 - "$archive" "$expected_sha" "$target" "$destination" <<'PY'
-          import hashlib
-          import json
-          import pathlib
-          import re
-          import shutil
-          import subprocess
-          import sys
-          import tarfile
+          python3 frontier13-calc-repo/orchestration.py extract-qualification-archive             --archive frontier13-evidence/artifacts/qualification-gnu.tar.gz             --sha256 3122a884bbde04dbfb400f8edaf592b5671220119d6c1f956c7cd6e34d500154             --target gnu             --destination frontier13-evidence/artifacts/gnu             | tee frontier13-evidence/artifacts/qualification-gnu-extract.json
+          python3 frontier13-calc-repo/orchestration.py extract-qualification-archive             --archive frontier13-evidence/artifacts/qualification-musl.tar.gz             --sha256 5d82b104b17e3151226b704be2ee852d3987c87b3f346e084c47e4fb90c2d254             --target musl             --destination frontier13-evidence/artifacts/musl             | tee frontier13-evidence/artifacts/qualification-musl-extract.json
 
-          archive = pathlib.Path(sys.argv[1])
-          expected_archive_sha = sys.argv[2]
-          expected_target = sys.argv[3]
-          destination = pathlib.Path(sys.argv[4])
-          expected_files = {
-              "kvm_integration", "adversarial", "vertical_slice",
-              "initramfs.cpio.gz", "disk.ext4", "expensive",
-          }
-          with archive.open("rb") as stream:
-              actual_archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-          if actual_archive_sha != expected_archive_sha:
-              raise SystemExit(f"archive digest mismatch: {archive}")
-          destination.mkdir(parents=True, exist_ok=False)
-          seen = set()
-          with tarfile.open(archive, "r|gz") as source:
-              for member in source:
-                  cap = 131072 if member.name == "manifest.json" else 32 * 1024 * 1024
-                  allowed = expected_files | {"manifest.json"}
-                  if (member.name not in allowed or member.name in seen or not member.isfile()
-                          or not 0 < member.size <= cap):
-                      raise SystemExit(f"invalid qualification archive member: {member.name}")
-                  incoming = source.extractfile(member)
-                  if incoming is None:
-                      raise SystemExit(f"unreadable archive member: {member.name}")
-                  output = destination / member.name
-                  with incoming, output.open("xb") as outgoing:
-                      shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
-                  seen.add(member.name)
-          if seen != expected_files | {"manifest.json"}:
-              raise SystemExit(f"qualification archive member set mismatch: {sorted(seen)}")
-          manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
-          required_fields = {"schema_version", "archive", "kind", "branch", "commit", "tree", "target", "files", "omitted_vmlinux_sha256"}
-          if set(manifest) != required_fields or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
-              raise SystemExit("unexpected qualification manifest schema")
-          expected_archive_name = (
-              "expensive-kvm-qualification-x86_64-no-kernel.tar.gz"
-              if expected_target == "x86_64-unknown-linux-gnu"
-              else "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz"
-          )
-          if (manifest["archive"] != expected_archive_name
-                  or manifest["kind"] != "kvm-qualification-suite-no-kernel"
-                  or manifest["target"] != expected_target
-                  or manifest["commit"] != "dab8657660b73e9d647eea1b1bff23207baa7531"
-                  or manifest["tree"] != "c657b14f485c16a4cccc17bd123b63c5f877e9dd"
-                  or not isinstance(manifest["branch"], str) or not manifest["branch"]):
-              raise SystemExit("qualification archive identity/source/target mismatch")
-          if set(manifest["files"]) != expected_files:
-              raise SystemExit("qualification manifest file set mismatch")
-          expected_fixture_hashes = {
-              "initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
-              "disk.ext4": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4",
-          }
-          for name, expected_digest in expected_fixture_hashes.items():
-              if manifest["files"][name].get("sha256") != expected_digest:
-                  raise SystemExit(f"historical fixture identity mismatch: {name}")
-          if manifest["omitted_vmlinux_sha256"] != "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2":
-              raise SystemExit("historical omitted-kernel digest mismatch")
-          for name in sorted(expected_files):
-              metadata = manifest["files"][name]
-              path = destination / name
-              if (set(metadata) != {"sha256", "size_bytes"}
-                      or type(metadata["size_bytes"]) is not int
-                      or not re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"])):
-                  raise SystemExit(f"invalid manifest metadata for {name}")
-              if metadata["size_bytes"] != path.stat().st_size:
-                  raise SystemExit(f"manifest size mismatch for {name}")
-              digest = hashlib.sha256(path.read_bytes()).hexdigest()
-              if metadata["sha256"] != digest:
-                  raise SystemExit(f"manifest SHA-256 mismatch for {name}")
-          for name in ("kvm_integration", "adversarial", "vertical_slice", "expensive"):
-              binary = destination / name
-              header = binary.read_bytes()[:20]
-              if (len(header) != 20 or header[:6] != b"\x7fELF\x02\x01"
-                      or header[16:18] != b"\x03\x00" or header[18:20] != b"\x3e\x00"):
-                  raise SystemExit(f"not an x86-64 PIE ELF binary: {name}")
-              program_headers = subprocess.check_output(["readelf", "-lW", str(binary)], text=True)
-              dynamic = subprocess.check_output(["readelf", "-dW", str(binary)], text=True)
-              has_interpreter = bool(re.search(r"^\s*INTERP\s", program_headers, re.M))
-              has_needed = "(NEEDED)" in dynamic
-              if expected_target == "x86_64-unknown-linux-musl":
-                  if has_interpreter or has_needed:
-                      raise SystemExit(f"musl binary is not static: {name}")
-              elif not has_interpreter or not has_needed:
-                  raise SystemExit(f"GNU binary is not dynamically linked: {name}")
-              binary.chmod(0o755)
-          print(json.dumps({"archive": str(archive), "archive_sha256": actual_archive_sha,
-                            "target": expected_target, "files": sorted(expected_files),
-                            "manifest": manifest}, indent=2))
-          PY
-          }
-          extract_qualification_archive frontier13-evidence/artifacts/qualification-gnu.tar.gz \
-            94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c \
-            x86_64-unknown-linux-gnu frontier13-evidence/artifacts/gnu
-          extract_qualification_archive frontier13-evidence/artifacts/qualification-musl.tar.gz \
-            5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092 \
-            x86_64-unknown-linux-musl frontier13-evidence/artifacts/musl
           python3 - <<'PY' | tee frontier13-evidence/artifacts/qualification-kernel-binding.txt
           import json
           from pathlib import Path
@@ -307,7 +182,11 @@ jobs:
           musl = json.loads(Path("frontier13-evidence/artifacts/musl/manifest.json").read_text())
           if gnu["omitted_vmlinux_sha256"] != musl["omitted_vmlinux_sha256"]:
               raise SystemExit("GNU/musl qualification archives bind different omitted kernel digests")
+          if gnu["commit"] != musl["commit"] or gnu["tree"] != musl["tree"]:
+              raise SystemExit("GNU/musl qualification archives bind different engine commits/trees")
           print("omitted_vmlinux_sha256=" + gnu["omitted_vmlinux_sha256"])
+          print("engine_commit=" + gnu["commit"])
+          print("engine_tree=" + gnu["tree"])
           PY
 
       - name: Run GNU and musl binary-only expensive doctor preflight
@@ -488,11 +367,11 @@ jobs:
           cat frontier13-evidence/terminal/terminal-writer.log
           exit "$writer_rc"
 
-      - name: Upload Frontier XIII.1 evidence bundle
+      - name: Upload Frontier XIV.1 evidence bundle
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: frontier-xiii1-c9398b3f-three-arm-${{ github.run_id }}
+          name: frontier-xiv1-42bbc398-three-arm-${{ github.run_id }}
           path: frontier13-evidence
           if-no-files-found: error
           retention-days: 30

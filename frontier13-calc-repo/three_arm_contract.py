@@ -25,7 +25,22 @@ from validator import (
 
 )
 
-SCHEMA_VERSION = "frontierxiii1-three-arm-v1"
+_FRONTIER14_1_DIR = Path(__file__).resolve().parents[1] / "frontier14_1"
+if str(_FRONTIER14_1_DIR) not in sys.path:
+    sys.path.insert(0, str(_FRONTIER14_1_DIR))
+
+from study_identity import (  # noqa: E402
+    ARM_CONFIGS,
+    DIAGNOSTIC_CONFIGS,
+    DIAGNOSTIC_IDENTITIES,
+    PRIMARY_IDENTITIES,
+    SCHEMA_VERSION,
+    STUDY_CONTRACT_ID,
+    STUDY_FRONTIER,
+    load_authoritative_study_identity,
+    verify_validator_expectations_against_frozen_handoff,
+)
+
 PRIMARY_ARMS = ("expensive_original", "expensive_optimized", "firecracker")
 DIAGNOSTIC_ARMS = ("profile_baseline", "optimized_physical_profiled", "optimized_auto_profiled")
 ARMS = PRIMARY_ARMS
@@ -33,67 +48,7 @@ ARM_LETTERS = {"expensive_original": "A", "expensive_optimized": "B", "firecrack
 DIAGNOSTIC_ARM_LETTERS = {"profile_baseline": "A", "optimized_physical_profiled": "B", "optimized_auto_profiled": "C"}
 EXPECTED_TRIPLETS = {"stage1": 1, "primary": 18, "diagnostic": 3}
 TOTAL_TRIALS = 66
-
-PRIMARY_IDENTITIES = {
-    "expensive_original": {
-        "binary_sha256": "39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17",
-        "source_instrumentation_commit": "1d9a990e6290f3fa3bf346d078b80a054acdb540",
-    },
-    "expensive_optimized": {
-        "binary_sha256": "e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6",
-        "source_commit": "dab8657660b73e9d647eea1b1bff23207baa7531",
-        "tree": "c657b14f485c16a4cccc17bd123b63c5f877e9dd",
-    },
-    "firecracker": {
-        "archive_sha256": "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
-        "binary_sha256": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
-        "version": "v1.18.0",
-    },
-}
-DIAGNOSTIC_IDENTITIES = {
-    "profile_baseline": {
-        "binary_sha256": "72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd",
-        "source_instrumentation_commit": "3e2f8fffaf44b5a39fa568976ed3d0f8f4c0b43f",
-    },
-    "optimized_physical_profiled": PRIMARY_IDENTITIES["expensive_optimized"],
-    "optimized_auto_profiled": PRIMARY_IDENTITIES["expensive_optimized"],
-}
 ARM_IDENTITIES = PRIMARY_IDENTITIES
-
-ARM_CONFIGS = {
-    "expensive_original": {
-        "config_id": "primary_xii1_coding_agent_eval",
-        "binary_identity": "expensive_original",
-        "environment": {"EXPENSIVE_WORK_DISK_COPY_MODE": None, "EXPENSIVE_PROFILE_PHASE": None},
-    },
-    "expensive_optimized": {
-        "config_id": "primary_xiii1_optimized",
-        "binary_identity": "expensive_optimized",
-        "environment": {"EXPENSIVE_WORK_DISK_COPY_MODE": "physical", "EXPENSIVE_PROFILE_PHASE": None},
-    },
-    "firecracker": {
-        "config_id": "firecracker_v1_18_0",
-        "binary_identity": "firecracker",
-        "environment": {"EXPENSIVE_WORK_DISK_COPY_MODE": None, "EXPENSIVE_PROFILE_PHASE": None},
-    },
-}
-DIAGNOSTIC_CONFIGS = {
-    "profile_baseline": {
-        "config_id": "diagnostic_profile_baseline",
-        "binary_identity": "profile_baseline",
-        "environment": {"EXPENSIVE_WORK_DISK_COPY_MODE": None, "EXPENSIVE_PROFILE_PHASE": "1"},
-    },
-    "optimized_physical_profiled": {
-        "config_id": "diagnostic_optimized_physical_profiled",
-        "binary_identity": "optimized_physical_profiled",
-        "environment": {"EXPENSIVE_WORK_DISK_COPY_MODE": "physical", "EXPENSIVE_PROFILE_PHASE": "1"},
-    },
-    "optimized_auto_profiled": {
-        "config_id": "diagnostic_optimized_auto_profiled",
-        "binary_identity": "optimized_auto_profiled",
-        "environment": {"EXPENSIVE_WORK_DISK_COPY_MODE": "auto", "EXPENSIVE_PROFILE_PHASE": "1"},
-    },
-}
 DIAGNOSTIC_ORDERS = (
     ("profile_baseline", "optimized_physical_profiled", "optimized_auto_profiled"),
     ("optimized_physical_profiled", "optimized_auto_profiled", "profile_baseline"),
@@ -323,8 +278,16 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     if not isinstance(bundle, dict):
         return {"valid": False, "verdict": "REJECTED", "errors": ["bundle must be an object"], "summary": {}}
-    if bundle.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"schema_version must be {SCHEMA_VERSION!r}")
+    # Always cross-check active validator expectations against the frozen handoff contract on disk
+    # so producer and validator cannot silently share a stale historical expectation.
+    frozen_identity = load_authoritative_study_identity()
+    errors.extend(
+        verify_validator_expectations_against_frozen_handoff(
+            PRIMARY_IDENTITIES, DIAGNOSTIC_IDENTITIES
+        )
+    )
+    if bundle.get("schema_version") != frozen_identity["schema_version"]:
+        errors.append(f"schema_version must be {frozen_identity['schema_version']!r}")
 
     stage = bundle.get("qualification_stage")
     valid_stage = isinstance(stage, str) and stage in EXPECTED_TRIPLETS
@@ -358,7 +321,9 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
 
     pinned = bundle.get("pinned_identities")
     stage_arms = arms_for_stage(stage) if valid_stage else PRIMARY_ARMS
-    expected_arm_identities = identities_for_stage(stage) if valid_stage else {}
+    expected_arm_identities = (
+        frozen_identity["diagnostic_identities"] if stage == "diagnostic" else frozen_identity["primary_identities"]
+    ) if valid_stage else {}
     if isinstance(pinned, dict):
         allowed_pinned_keys = {
             "kernel_sha256", "initramfs_sha256", "agent_ext4_sha256", "repo_tar_sha256", "arm_identities",
@@ -382,7 +347,7 @@ def validate_three_arm_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                 if arm_ids.get(arm) != expected:
                     errors.append(f"arm identity mismatch for {arm}")
         if stage != "diagnostic":
-            fc = PRIMARY_IDENTITIES["firecracker"]
+            fc = frozen_identity["primary_identities"]["firecracker"]
             for key, value in (("firecracker_archive_sha256", fc["archive_sha256"]),
                                 ("firecracker_binary_sha256", fc["binary_sha256"]),
                                 ("firecracker_version", fc["version"])):

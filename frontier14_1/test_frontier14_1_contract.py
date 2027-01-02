@@ -1217,5 +1217,229 @@ class Frontier141ContractTests(unittest.TestCase):
         self.assertFalse(bad["valid"])
         self.assertTrue(any("measured trapezoid" in e for e in bad["errors"]), bad["errors"])
 
+    def test_29_reject_historical_xii1_binary_substituted_into_arm_a(self):
+        """v5 Workstream B.1: historical XII.1 binary substituted into Primary A must fail closed."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        sys.path.insert(0, str(repo_root / "frontier14_1"))
+        import study_identity
+        import test_frontier13
+        import three_arm_contract
+
+        bundle = test_frontier13.make_bundle("primary")
+        bundle["pinned_identities"]["arm_identities"]["expensive_original"]["binary_sha256"] = (
+            study_identity.HISTORICAL_XII1_CODING_AGENT_EVAL_SHA256
+        )
+        for trial in bundle["trials"]:
+            if trial["engine"] == "expensive_original":
+                trial["executable_binding"]["binary_sha256"] = study_identity.HISTORICAL_XII1_CODING_AGENT_EVAL_SHA256
+                trial["executable_binding"]["identity"]["binary_sha256"] = study_identity.HISTORICAL_XII1_CODING_AGENT_EVAL_SHA256
+        report = three_arm_contract.validate_three_arm_bundle(bundle)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("expensive_original" in e or "identity mismatch" in e for e in report["errors"]), report["errors"])
+
+    def test_30_reject_historical_xiii1_binary_substituted_into_arm_b(self):
+        """v5 Workstream B.2: historical XIII.1 binary substituted into Primary B must fail closed."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        sys.path.insert(0, str(repo_root / "frontier14_1"))
+        import study_identity
+        import test_frontier13
+        import three_arm_contract
+
+        xiii1_sha = study_identity.PRIMARY_IDENTITIES["expensive_original"]["binary_sha256"]
+        bundle = test_frontier13.make_bundle("primary")
+        bundle["pinned_identities"]["arm_identities"]["expensive_optimized"]["binary_sha256"] = xiii1_sha
+        for trial in bundle["trials"]:
+            if trial["engine"] == "expensive_optimized":
+                trial["executable_binding"]["binary_sha256"] = xiii1_sha
+                trial["executable_binding"]["identity"]["binary_sha256"] = xiii1_sha
+        report = three_arm_contract.validate_three_arm_bundle(bundle)
+        self.assertFalse(report["valid"])
+        self.assertTrue(any("expensive_optimized" in e or "identity mismatch" in e for e in report["errors"]), report["errors"])
+
+    def test_31_reject_xiii1_core_archives_substituted_for_xiv1(self):
+        """v5 Workstream B.3: XIII.1 core archives substituted for XIV.1 fail in download, extract, core gate, and terminal."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        sys.path.insert(0, str(repo_root / "frontier14_1"))
+        import orchestration as orch
+        import study_identity
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Baseline role MUST structurally refuse downloading XIII.1 core archives
+            baseline_meta = {
+                "tag_name": study_identity.BASELINE_RELEASE_TAG,
+                "draft": False,
+                "prerelease": True,
+                "target_commitish": study_identity.BASELINE_RELEASE_TARGET,
+                "assets": [
+                    {
+                        "name": name,
+                        "digest": "sha256:" + sha,
+                        "size": size,
+                        "state": "uploaded",
+                        "browser_download_url": f"https://github.com/piperland/expensive-bench/releases/download/{study_identity.BASELINE_RELEASE_TAG}/{name}",
+                    }
+                    for name, (sha, size) in study_identity.BASELINE_EXPECTED_ASSETS.items()
+                ],
+            }
+            meta_path = root / "baseline-release.json"
+            meta_path.write_text(json.dumps(baseline_meta), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not permitted for role='baseline'"):
+                orch.download_asset_by_sha(
+                    meta_path,
+                    study_identity.HISTORICAL_XIII1_GNU_ARCHIVE_SHA256,
+                    study_identity.HISTORICAL_XIII1_GNU_ARCHIVE_SIZE,
+                    root / "stale-gnu.tar.gz",
+                    role="baseline",
+                )
+            with self.assertRaisesRegex(ValueError, "not permitted for role='baseline'"):
+                orch.download_asset_by_sha(
+                    meta_path,
+                    study_identity.HISTORICAL_XIII1_MUSL_ARCHIVE_SHA256,
+                    study_identity.HISTORICAL_XIII1_MUSL_ARCHIVE_SIZE,
+                    root / "stale-musl.tar.gz",
+                    role="baseline",
+                )
+
+            # 2. extract_qualification_archive rejects XIII.1 archive SHA-256
+            fake_archive = root / "stale.tar.gz"
+            fake_archive.write_bytes(b"stale xiii.1 archive bytes")
+            with self.assertRaisesRegex(ValueError, "does not match pinned Frontier XIV.1 gnu archive"):
+                orch.extract_qualification_archive(
+                    fake_archive,
+                    study_identity.HISTORICAL_XIII1_GNU_ARCHIVE_SHA256,
+                    "gnu",
+                    root / "extracted-gnu",
+                )
+
+            # 3. Terminal receipt writer rejects stale XIII.1 core-gnu qualification.json
+            ev = root / "frontier13-evidence"
+            (ev / "preflight" / "core-gnu").mkdir(parents=True)
+            (ev / "preflight" / "core-gnu" / "qualification.json").write_text(
+                json.dumps({
+                    "target": "gnu",
+                    "engine_commit": "dab8657660b73e9d647eea1b1bff23207baa7531",
+                    "tree": "c657b14f485c16a4cccc17bd123b63c5f877e9dd",
+                    "status": "PASS",
+                }),
+                encoding="utf-8",
+            )
+            term = orch.write_terminal_receipts(
+                ev,
+                {name: "success" for name in orch.GATE_NAMES},
+                {"stage1": "skipped", "primary": "skipped", "diagnostic": "skipped"},
+            )
+            self.assertEqual(term["qualification_status"], "INCOMPLETE_OR_INVALID")
+            self.assertTrue(any("core-gnu" in e for e in term["core_identity_errors"]), term["core_identity_errors"])
+
+    def test_32_reject_correct_labels_paired_with_incorrect_executable_hashes(self):
+        """v5 Workstream B.4: correct XIV.1/XIII.1 commit/tree/config labels paired with wrong binary SHA-256 must fail."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        import test_frontier13
+        import three_arm_contract
+
+        for arm in ("expensive_original", "expensive_optimized", "firecracker"):
+            bundle = test_frontier13.make_bundle("stage1")
+            trial = next(t for t in bundle["trials"] if t["engine"] == arm)
+            # Keep commit/tree/config_id labels completely intact, alter only executable hash
+            trial["executable_binding"]["binary_sha256"] = "aa" * 32
+            report = three_arm_contract.validate_three_arm_bundle(bundle)
+            self.assertFalse(report["valid"], f"wrong hash for {arm} should fail")
+
+    def test_33_reject_incorrect_diagnostic_binary_provenance(self):
+        """v5 Workstream B.5: wrong diagnostic baseline or stale XIII.1 binary in profiled XIV.1 arms must fail."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        sys.path.insert(0, str(repo_root / "frontier14_1"))
+        import study_identity
+        import test_frontier13
+        import three_arm_contract
+
+        # Case A: wrong profile_baseline provenance
+        b1 = test_frontier13.make_bundle("diagnostic")
+        b1["pinned_identities"]["arm_identities"]["profile_baseline"]["binary_sha256"] = (
+            study_identity.HISTORICAL_XII1_CODING_AGENT_EVAL_SHA256
+        )
+        self.assertFalse(three_arm_contract.validate_three_arm_bundle(b1)["valid"])
+
+        # Case B: XIII.1 binary substituted into optimized_physical_profiled (must be XIV.1!)
+        b2 = test_frontier13.make_bundle("diagnostic")
+        xiii1_id = copy.deepcopy(study_identity.PRIMARY_IDENTITIES["expensive_original"])
+        b2["pinned_identities"]["arm_identities"]["optimized_physical_profiled"] = xiii1_id
+        for t in b2["trials"]:
+            if t["engine"] == "optimized_physical_profiled":
+                t["executable_binding"]["binary_sha256"] = xiii1_id["binary_sha256"]
+                t["executable_binding"]["identity"] = copy.deepcopy(xiii1_id)
+        self.assertFalse(three_arm_contract.validate_three_arm_bundle(b2)["valid"])
+
+    def test_34_reject_producer_and_validator_sharing_incorrect_historical_expectation(self):
+        """v5 Workstream B.6: even if producer & validator share stale XII.1-vs-XIII.1 expectations, frozen handoff rejects it."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier13-calc-repo"))
+        sys.path.insert(0, str(repo_root / "frontier14_1"))
+        import study_identity
+        import test_frontier13
+        import three_arm_contract
+
+        stale_primary = {
+            "expensive_original": {
+                "binary_sha256": study_identity.HISTORICAL_XII1_CODING_AGENT_EVAL_SHA256,
+                "source_instrumentation_commit": study_identity.HISTORICAL_XII1_SOURCE_COMMIT,
+            },
+            "expensive_optimized": {
+                "binary_sha256": "e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6",
+                "source_commit": "dab8657660b73e9d647eea1b1bff23207baa7531",
+                "tree": "c657b14f485c16a4cccc17bd123b63c5f877e9dd",
+            },
+            "firecracker": copy.deepcopy(study_identity.PRIMARY_IDENTITIES["firecracker"]),
+        }
+        stale_diag = {
+            "profile_baseline": copy.deepcopy(study_identity.DIAGNOSTIC_IDENTITIES["profile_baseline"]),
+            "optimized_physical_profiled": copy.deepcopy(stale_primary["expensive_optimized"]),
+            "optimized_auto_profiled": copy.deepcopy(stale_primary["expensive_optimized"]),
+        }
+        # Simulate BOTH producer (make_bundle) and validator (three_arm_contract) sharing the stale XIII.1 expectation
+        with patch.object(three_arm_contract, "PRIMARY_IDENTITIES", stale_primary), \
+             patch.object(three_arm_contract, "ARM_IDENTITIES", stale_primary), \
+             patch.object(three_arm_contract, "DIAGNOSTIC_IDENTITIES", stale_diag):
+            stale_bundle = test_frontier13.make_bundle("stage1")
+            report = three_arm_contract.validate_three_arm_bundle(stale_bundle)
+            self.assertFalse(report["valid"])
+            self.assertTrue(
+                any("diverge from frozen Frontier XIV.1 handoff" in e for e in report["errors"]),
+                report["errors"],
+            )
+
+    def test_35_workflow_consumed_config_and_fetch_paths_bind_authoritative_xiv1_identities(self):
+        """v5: actual workflow file consumes authoritative XIV.1 identities and contains zero stale XII.1/XIII.1 core bindings."""
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "frontier14_1"))
+        import study_identity
+
+        wf_text = (repo_root / ".github" / "workflows" / "frontier-vii-c9398b3f-coding-agent-v3.yml").read_text(encoding="utf-8")
+        # Must NOT reference XII.1 release/binary or XIII.1 core qualification archives
+        self.assertNotIn("qualification-xii.1-1d9a990e", wf_text)
+        self.assertNotIn(study_identity.HISTORICAL_XII1_CODING_AGENT_EVAL_SHA256, wf_text)
+        self.assertNotIn(study_identity.HISTORICAL_XIII1_GNU_ARCHIVE_SHA256, wf_text)
+        self.assertNotIn(study_identity.HISTORICAL_XIII1_MUSL_ARCHIVE_SHA256, wf_text)
+        # Must bind exact XIV.1 candidate binary, XIV.1 GNU/musl archives, XIII.1 Arm A binary, and Firecracker v1.18.0
+        self.assertIn(study_identity.PRIMARY_IDENTITIES["expensive_original"]["binary_sha256"], wf_text)
+        self.assertIn(study_identity.PRIMARY_IDENTITIES["expensive_optimized"]["binary_sha256"], wf_text)
+        self.assertIn(study_identity.PRIMARY_IDENTITIES["firecracker"]["binary_sha256"], wf_text)
+        self.assertIn(study_identity.ARCHIVE_SHA256["gnu"], wf_text)
+        self.assertIn(study_identity.ARCHIVE_SHA256["musl"], wf_text)
+        self.assertIn("--role candidate", wf_text)
+        self.assertIn("--role baseline", wf_text)
+        self.assertIn("extract-qualification-archive", wf_text)
+        # Must preserve 1+18+3 triplet protocol and 46 GNU/musl core tests
+        self.assertIn("--qualification-stage stage1 --pairs 1 --competitive", wf_text)
+        self.assertIn("--qualification-stage primary --pairs 18 --competitive", wf_text)
+        self.assertIn("--qualification-stage diagnostic --pairs 3 --competitive --diagnostic-mode", wf_text)
+        self.assertIn("core_suite=23/23", wf_text)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

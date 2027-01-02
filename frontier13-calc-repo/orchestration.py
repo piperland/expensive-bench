@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed orchestration helpers for Frontier XIII.1 hardware qualification."""
+"""Fail-closed orchestration helpers for Frontier XIV.1 hardware qualification."""
 from __future__ import annotations
 
 import argparse
@@ -11,38 +11,48 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
-REPOSITORY = "piperland/expensive-bench"
-RELEASE_TAG = "qualification-xiii.1-dab86576"
-RELEASE_TARGET = "f092d133a403de5e9db21d8d6b55717f916bcb09"
-RELEASE_API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/tags/{RELEASE_TAG}"
-TAG_URL = "https://github.com/piperland/expensive-bench.git"
-EXPECTED_ASSETS = {
-    "coding_agent_eval-optimized": (
-        "e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6", 1260648
-    ),
-    "coding_agent_eval-profiling-only": (
-        "72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd", 1003960
-    ),
-    "expensive-kvm-qualification-x86_64-no-kernel.tar.gz": (
-        "94b1134640a209143d0dd16b402128a6e8c3e800772042304853b3e578102a7c", 2937805
-    ),
-    "expensive-kvm-qualification-x86_64-musl-no-kernel.tar.gz": (
-        "5fe0757b0f79f4fe34fcd8d9b7206d21e8b44ff26a46d2ab07a3c58fdc748092", 3205268
-    ),
-}
-ENGINE_COMMIT = "dab8657660b73e9d647eea1b1bff23207baa7531"
-ENGINE_TREE = "c657b14f485c16a4cccc17bd123b63c5f877e9dd"
-QUALIFICATION_KERNEL_SHA256 = "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
-FIXTURE_SHA256 = {
-    "initramfs.cpio.gz": "1b66f9750c63f11d3eda4a59128413af92c955684b14b95e6c9a306332445494",
-    "disk.ext4": "f636ad177d2436b4c1f375a40a8bb63e6117d523dacd7aeba59e53ac39465ab4",
-}
-CORE_SUITES = {"kvm_integration": 12, "adversarial": 5, "vertical_slice": 6}
+_FRONTIER14_1_DIR = pathlib.Path(__file__).resolve().parents[1] / "frontier14_1"
+if str(_FRONTIER14_1_DIR) not in sys.path:
+    sys.path.insert(0, str(_FRONTIER14_1_DIR))
+
+from study_identity import (  # noqa: E402
+    ARCHIVE_NAMES,
+    ARCHIVE_SHA256,
+    BASELINE_ALLOWED_DOWNLOADS,
+    BASELINE_EXPECTED_ASSETS,
+    BASELINE_RELEASE_API_URL,
+    BASELINE_RELEASE_TAG,
+    BASELINE_RELEASE_TARGET,
+    CORE_SUITES,
+    DIAGNOSTIC_IDENTITIES,
+    ENGINE_BRANCH,
+    ENGINE_COMMIT,
+    ENGINE_TREE,
+    EXPECTED_ASSETS,
+    FIXTURE_SHA256,
+    KVM_HARDWARE_TESTS_EXPECTED_PER_TARGET,
+    PARENT_FRONTIER_XIII_1_COMMIT,
+    PARENT_FRONTIER_XIV_COMMIT,
+    PRIMARY_IDENTITIES,
+    QUALIFICATION_KERNEL_SHA256,
+    QUALIFICATION_MANIFEST_REQUIRED_FIELDS,
+    RELEASE_API_URL,
+    RELEASE_TAG,
+    RELEASE_TARGET,
+    REPOSITORY,
+    STUDY_CONTRACT_ID,
+    STUDY_FRONTIER,
+    TAG_URL,
+    TARGET_BINARY_SHA256,
+    load_authoritative_study_identity,
+)
+
 EXPECTED_PACKAGE_FILES = {
     *CORE_SUITES, "initramfs.cpio.gz", "disk.ext4", "expensive"
 }
@@ -62,15 +72,36 @@ def sha256_file(path: pathlib.Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def validate_release_metadata(release: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _release_spec(role: str) -> tuple[str, str, str, dict[str, tuple[str, int]], dict[str, tuple[str, int]]]:
+    if role == "candidate":
+        return (
+            RELEASE_TAG,
+            RELEASE_TARGET,
+            RELEASE_API_URL,
+            EXPECTED_ASSETS,
+            EXPECTED_ASSETS,
+        )
+    if role == "baseline":
+        return (
+            BASELINE_RELEASE_TAG,
+            BASELINE_RELEASE_TARGET,
+            BASELINE_RELEASE_API_URL,
+            BASELINE_EXPECTED_ASSETS,
+            BASELINE_ALLOWED_DOWNLOADS,
+        )
+    raise ValueError(f"unsupported release role: {role!r}")
+
+
+def validate_release_metadata(release: dict[str, Any], *, role: str = "candidate") -> dict[str, dict[str, Any]]:
+    release_tag, release_target, _api_url, expected_assets, _allowed = _release_spec(role)
     if not isinstance(release, dict):
         raise ValueError("release metadata must be a JSON object")
-    if (release.get("tag_name") != RELEASE_TAG or release.get("draft") is not False
+    if (release.get("tag_name") != release_tag or release.get("draft") is not False
             or release.get("prerelease") is not True
-            or release.get("target_commitish") != RELEASE_TARGET):
+            or release.get("target_commitish") != release_target):
         raise ValueError("release tag, target commit, draft, or prerelease identity mismatch")
     assets = release.get("assets")
-    if not isinstance(assets, list) or len(assets) != len(EXPECTED_ASSETS):
+    if not isinstance(assets, list) or len(assets) != len(expected_assets):
         raise ValueError("release asset count mismatch")
     by_name: dict[str, dict[str, Any]] = {}
     for asset in assets:
@@ -80,9 +111,9 @@ def validate_release_metadata(release: dict[str, Any]) -> dict[str, dict[str, An
         if not isinstance(name, str) or name in by_name:
             raise ValueError("release asset names are missing or duplicated")
         by_name[name] = asset
-    if set(by_name) != set(EXPECTED_ASSETS):
+    if set(by_name) != set(expected_assets):
         raise ValueError("release asset membership mismatch")
-    for name, (expected_sha, expected_size) in EXPECTED_ASSETS.items():
+    for name, (expected_sha, expected_size) in expected_assets.items():
         asset = by_name[name]
         url = asset.get("browser_download_url")
         parsed = urllib.parse.urlparse(url if isinstance(url, str) else "")
@@ -94,8 +125,15 @@ def validate_release_metadata(release: dict[str, Any]) -> dict[str, dict[str, An
     return by_name
 
 
-def verify_tag_target(lines: str, expected_commit: str = RELEASE_TARGET) -> None:
-    direct_ref = f"refs/tags/{RELEASE_TAG}"
+def verify_tag_target(
+    lines: str,
+    expected_commit: str | None = None,
+    *,
+    role: str = "candidate",
+) -> None:
+    release_tag, release_target, _api_url, _expected, _allowed = _release_spec(role)
+    target = expected_commit if expected_commit is not None else release_target
+    direct_ref = f"refs/tags/{release_tag}"
     peeled_ref = direct_ref + "^{}"
     refs: dict[str, str] = {}
     for line in lines.splitlines():
@@ -105,7 +143,7 @@ def verify_tag_target(lines: str, expected_commit: str = RELEASE_TARGET) -> None
                 raise ValueError("duplicate release tag ref in remote response")
             refs[fields[1]] = fields[0]
     resolved = refs.get(peeled_ref, refs.get(direct_ref))
-    if resolved != expected_commit:
+    if resolved != target:
         raise ValueError("existing release tag does not resolve to the authorized benchmark commit")
 
 
@@ -113,12 +151,15 @@ def fetch_release_metadata(
     destination: pathlib.Path,
     opener: Callable[..., Any] | None = None,
     tag_lookup: Callable[[], str] | None = None,
+    *,
+    role: str = "candidate",
 ) -> dict[str, Any]:
+    release_tag, _release_target, api_url, _expected, _allowed = _release_spec(role)
     destination = pathlib.Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(
-        RELEASE_API_URL,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "expensive-xiii1-qualifier"},
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "expensive-xiv1-qualifier"},
     )
     open_url = opener or urllib.request.urlopen
     with open_url(request, timeout=30) as response:
@@ -129,23 +170,23 @@ def fetch_release_metadata(
     with destination.open("xb") as stream:
         stream.write(raw)
     release = json.loads(raw.decode("utf-8"))
-    validate_release_metadata(release)
+    validate_release_metadata(release, role=role)
     if tag_lookup is None:
         result = subprocess.run(
             ["git", "ls-remote", "--tags", TAG_URL,
-             f"refs/tags/{RELEASE_TAG}", f"refs/tags/{RELEASE_TAG}^{{}}"],
+             f"refs/tags/{release_tag}", f"refs/tags/{release_tag}^{{}}"],
             check=True, capture_output=True, text=True, timeout=30,
         )
         tag_lines = result.stdout
     else:
         tag_lines = tag_lookup()
-    verify_tag_target(tag_lines)
+    verify_tag_target(tag_lines, role=role)
     return release
 
 
-def load_release_metadata(path: pathlib.Path) -> dict[str, Any]:
+def load_release_metadata(path: pathlib.Path, *, role: str = "candidate") -> dict[str, Any]:
     release = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    validate_release_metadata(release)
+    validate_release_metadata(release, role=role)
     return release
 
 
@@ -155,17 +196,23 @@ def download_asset_by_sha(
     size_bytes: int,
     destination: pathlib.Path,
     opener: Callable[..., Any] | None = None,
+    *,
+    role: str = "candidate",
 ) -> pathlib.Path:
-    release = load_release_metadata(metadata_path)
+    _tag, _target, _url, _expected, allowed_downloads = _release_spec(role)
+    release = load_release_metadata(metadata_path, role=role)
     matches = [a for a in release["assets"] if a.get("digest") == "sha256:" + sha256]
     if len(matches) != 1:
         raise ValueError("asset digest must identify exactly one published asset")
     asset = matches[0]
-    expected = EXPECTED_ASSETS.get(asset["name"])
+    expected = allowed_downloads.get(asset["name"])
     if expected != (sha256, size_bytes) or asset["size"] != size_bytes:
-        raise ValueError("requested asset identity does not match the pinned allowlist")
+        raise ValueError(
+            f"requested asset {asset['name']!r} is not permitted for role={role!r} "
+            "or does not match the pinned allowlist"
+        )
     request = urllib.request.Request(
-        asset["browser_download_url"], headers={"User-Agent": "expensive-xiii1-qualifier"}
+        asset["browser_download_url"], headers={"User-Agent": "expensive-xiv1-qualifier"}
     )
     open_url = opener or urllib.request.urlopen
     chunks: list[bytes] = []
@@ -207,6 +254,127 @@ def verify_elf_linkage(path: pathlib.Path, target: str) -> dict[str, Any]:
     return {"path": str(path), "target": target, "interpreter": has_interpreter, "needed": has_needed}
 
 
+def validate_qualification_manifest(
+    manifest: dict[str, Any],
+    *,
+    target: str,
+    check_archive_name: bool = True,
+) -> None:
+    if target not in {"gnu", "musl"}:
+        raise ValueError(f"unsupported qualification target: {target!r}")
+    expected_triple = "x86_64-unknown-linux-gnu" if target == "gnu" else "x86_64-unknown-linux-musl"
+    if not isinstance(manifest, dict):
+        raise ValueError("qualification manifest must be a JSON object")
+    if set(manifest) != QUALIFICATION_MANIFEST_REQUIRED_FIELDS:
+        raise ValueError(
+            f"unexpected qualification manifest schema: got {sorted(manifest)}, "
+            f"expected {sorted(QUALIFICATION_MANIFEST_REQUIRED_FIELDS)}"
+        )
+    if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+        raise ValueError("unexpected qualification manifest schema_version")
+    if check_archive_name and manifest.get("archive") != ARCHIVE_NAMES[target]:
+        raise ValueError(
+            f"qualification archive name mismatch: {manifest.get('archive')!r} != {ARCHIVE_NAMES[target]!r}"
+        )
+    if (manifest.get("kind") != "kvm-qualification-suite-no-kernel"
+            or manifest.get("frontier") != STUDY_FRONTIER
+            or manifest.get("target") != expected_triple
+            or manifest.get("commit") != ENGINE_COMMIT
+            or manifest.get("tree") != ENGINE_TREE
+            or manifest.get("branch") != ENGINE_BRANCH
+            or manifest.get("parent_frontier_xiii_1_commit") != PARENT_FRONTIER_XIII_1_COMMIT
+            or manifest.get("parent_frontier_xiv_commit") != PARENT_FRONTIER_XIV_COMMIT
+            or manifest.get("kvm_hardware_tests_expected") != KVM_HARDWARE_TESTS_EXPECTED_PER_TARGET
+            or manifest.get("omitted_vmlinux_sha256") != QUALIFICATION_KERNEL_SHA256):
+        raise ValueError(f"{target} qualification manifest identity/source/target mismatch")
+    files = manifest.get("files")
+    if not isinstance(files, dict) or set(files) != EXPECTED_PACKAGE_FILES:
+        raise ValueError(f"{target} qualification manifest file set mismatch")
+
+
+def extract_qualification_archive(
+    archive: pathlib.Path,
+    expected_archive_sha: str,
+    target: str,
+    destination: pathlib.Path,
+    *,
+    verify_linkage_fn: Callable[[pathlib.Path, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if target not in {"gnu", "musl"}:
+        raise ValueError("target must be gnu or musl")
+    expected_triple = "x86_64-unknown-linux-gnu" if target == "gnu" else "x86_64-unknown-linux-musl"
+    pinned_archive_sha = ARCHIVE_SHA256[target]
+    if expected_archive_sha != pinned_archive_sha:
+        raise ValueError(
+            f"requested archive SHA-256 {expected_archive_sha} does not match pinned "
+            f"Frontier {STUDY_FRONTIER} {target} archive {pinned_archive_sha}"
+        )
+    archive = pathlib.Path(archive)
+    actual_archive_sha = sha256_file(archive)
+    if actual_archive_sha != pinned_archive_sha:
+        raise ValueError(f"archive digest mismatch: {archive} ({actual_archive_sha} != {pinned_archive_sha})")
+
+    destination = pathlib.Path(destination)
+    destination.mkdir(parents=True, exist_ok=False)
+    seen: set[str] = set()
+    allowed = EXPECTED_PACKAGE_FILES | {"manifest.json"}
+    with tarfile.open(archive, "r|gz") as source:
+        for member in source:
+            cap = 131072 if member.name == "manifest.json" else 32 * 1024 * 1024
+            if (member.name not in allowed or member.name in seen or not member.isfile()
+                    or not 0 < member.size <= cap):
+                raise ValueError(f"invalid qualification archive member: {member.name}")
+            incoming = source.extractfile(member)
+            if incoming is None:
+                raise ValueError(f"unreadable archive member: {member.name}")
+            output = destination / member.name
+            with incoming, output.open("xb") as outgoing:
+                shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+            seen.add(member.name)
+    if seen != allowed:
+        raise ValueError(f"qualification archive member set mismatch: {sorted(seen)}")
+
+    manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+    validate_qualification_manifest(manifest, target=target, check_archive_name=True)
+
+    for name, expected_digest in FIXTURE_SHA256.items():
+        if manifest["files"][name].get("sha256") != expected_digest:
+            raise ValueError(f"fixture identity mismatch in manifest: {name}")
+    for name, expected_digest in TARGET_BINARY_SHA256[target].items():
+        if manifest["files"][name].get("sha256") != expected_digest:
+            raise ValueError(f"Frontier {STUDY_FRONTIER} {target} binary identity mismatch in manifest: {name}")
+
+    for name in sorted(EXPECTED_PACKAGE_FILES):
+        metadata = manifest["files"][name]
+        path = destination / name
+        if (set(metadata) != {"sha256", "size_bytes"}
+                or type(metadata["size_bytes"]) is not int
+                or not re.fullmatch(r"[0-9a-f]{64}", metadata["sha256"])):
+            raise ValueError(f"invalid manifest metadata for {name}")
+        if metadata["size_bytes"] != path.stat().st_size:
+            raise ValueError(f"manifest size mismatch for {name}")
+        digest = sha256_file(path)
+        if metadata["sha256"] != digest:
+            raise ValueError(f"manifest SHA-256 mismatch for {name}")
+
+    linkage_checker = verify_linkage_fn or verify_elf_linkage
+    for name in ("kvm_integration", "adversarial", "vertical_slice", "expensive"):
+        binary = destination / name
+        linkage_checker(binary, expected_triple)
+        binary.chmod(0o755)
+
+    return {
+        "archive": str(archive),
+        "archive_sha256": actual_archive_sha,
+        "target": expected_triple,
+        "frontier": STUDY_FRONTIER,
+        "commit": ENGINE_COMMIT,
+        "tree": ENGINE_TREE,
+        "files": sorted(EXPECTED_PACKAGE_FILES),
+        "manifest": manifest,
+    }
+
+
 def _read_kv_receipt(path: pathlib.Path) -> dict[str, str]:
     result: dict[str, str] = {}
     for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
@@ -241,18 +409,20 @@ def run_core_target(
     if sha256_file(kernel) != QUALIFICATION_KERNEL_SHA256:
         raise ValueError("qualification kernel digest mismatch")
     manifest = json.loads((package_dir / "manifest.json").read_text(encoding="utf-8"))
-    expected_target = "x86_64-unknown-linux-gnu" if target == "gnu" else "x86_64-unknown-linux-musl"
-    if (manifest.get("commit") != ENGINE_COMMIT or manifest.get("tree") != ENGINE_TREE
-            or manifest.get("target") != expected_target
-            or manifest.get("omitted_vmlinux_sha256") != QUALIFICATION_KERNEL_SHA256
-            or set(manifest.get("files", {})) != EXPECTED_PACKAGE_FILES):
-        raise ValueError(f"{target} package identity or member manifest mismatch")
+    validate_qualification_manifest(manifest, target=target, check_archive_name=False)
     for name, expected_hash in FIXTURE_SHA256.items():
         fixture = package_dir / name
         if not fixture.is_file() or sha256_file(fixture) != expected_hash:
             raise ValueError(f"{target} package fixture mismatch: {name}")
         if manifest["files"].get(name, {}).get("sha256") != expected_hash:
             raise ValueError(f"{target} package fixture manifest mismatch: {name}")
+    for name, expected_hash in TARGET_BINARY_SHA256[target].items():
+        binary = package_dir / name
+        if not binary.is_file():
+            raise ValueError(f"{target} qualification executable is missing: {name}")
+        actual_hash = sha256_file(binary)
+        if actual_hash != expected_hash or manifest["files"].get(name, {}).get("sha256") != expected_hash:
+            raise ValueError(f"{target} package binary digest mismatch for {name}")
     for name in CORE_SUITES:
         binary = package_dir / name
         if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -265,7 +435,7 @@ def run_core_target(
 
     output_dir.mkdir(parents=True, exist_ok=False)
     run_suite = suite_runner or _default_suite_runner()
-    with tempfile.TemporaryDirectory(prefix=f"frontier13-core-{target}-") as workspace_name:
+    with tempfile.TemporaryDirectory(prefix=f"frontier14-1-core-{target}-") as workspace_name:
         workspace = pathlib.Path(workspace_name).resolve()
         env = {
             **os.environ,
@@ -279,11 +449,14 @@ def run_core_target(
             "EXPENSIVE_TEST_DISK": str((package_dir / "disk.ext4").resolve()),
         }
         result: dict[str, Any] = {
+            "study_frontier": STUDY_FRONTIER,
+            "study_contract_id": STUDY_CONTRACT_ID,
             "target": target,
             "engine_commit": ENGINE_COMMIT,
             "tree": ENGINE_TREE,
             "kernel_sha256": QUALIFICATION_KERNEL_SHA256,
             "fixture_sha256": dict(FIXTURE_SHA256),
+            "binary_sha256": dict(TARGET_BINARY_SHA256[target]),
             "environment": {k: env[k] for k in (
                 "EXPENSIVE_TEST_KERNEL", "EXPENSIVE_TEST_INITRAMFS", "EXPENSIVE_TEST_DISK"
             )},
@@ -374,6 +547,7 @@ def write_terminal_receipts(
     evidence_root = pathlib.Path(evidence_root)
     terminal = evidence_root / "terminal"
     terminal.mkdir(parents=True, exist_ok=True)
+    frozen = load_authoritative_study_identity()
     write_errors: list[str] = []
     gates: dict[str, str] = {}
     for name in GATE_NAMES:
@@ -384,6 +558,25 @@ def write_terminal_receipts(
             (terminal / f"gate-{name}.txt").write_text(text, encoding="utf-8")
         except OSError as exc:
             write_errors.append(f"gate-{name}: {exc}")
+
+    # Independently verify core qualification receipts against frozen XIV.1 identity if present.
+    core_identity_errors: list[str] = []
+    for target in ("gnu", "musl"):
+        core_receipt_path = evidence_root / "preflight" / f"core-{target}" / "qualification.json"
+        if core_receipt_path.is_file():
+            try:
+                core_doc = json.loads(core_receipt_path.read_text(encoding="utf-8"))
+                if (core_doc.get("engine_commit") != frozen["engine_commit"]
+                        or core_doc.get("tree") != frozen["engine_tree"]
+                        or core_doc.get("status") != "PASS"):
+                    core_identity_errors.append(
+                        f"core-{target}: expected Frontier {frozen['frontier']} commit "
+                        f"{frozen['engine_commit']} tree {frozen['engine_tree']} PASS, "
+                        f"got commit={core_doc.get('engine_commit')!r} tree={core_doc.get('tree')!r} "
+                        f"status={core_doc.get('status')!r}"
+                    )
+            except Exception as exc:
+                core_identity_errors.append(f"core-{target}: unreadable qualification.json: {exc}")
 
     stages: dict[str, Any] = {}
     for name, (relative_outdir, planned) in STAGE_PLAN.items():
@@ -447,14 +640,35 @@ def write_terminal_receipts(
     all_gates_passed = all(gates.get(name) == "PASSED" for name in GATE_NAMES)
     all_stages_passed = all(row["qualification"] == "QUALIFIED" for row in stages.values())
     overall = {
-        "qualification_status": "ALL_STAGES_VALID" if all_gates_passed and all_stages_passed else "INCOMPLETE_OR_INVALID",
+        "qualification_status": (
+            "ALL_STAGES_VALID"
+            if all_gates_passed and all_stages_passed and not core_identity_errors
+            else "INCOMPLETE_OR_INVALID"
+        ),
+        "study_identity": {
+            "frontier": frozen["frontier"],
+            "contract_id": frozen["contract_id"],
+            "candidate_release_tag": frozen["release_tag"],
+            "baseline_release_tag": frozen["baseline_release_tag"],
+            "engine_commit": frozen["engine_commit"],
+            "engine_tree": frozen["engine_tree"],
+            "primary_identities": frozen["primary_identities"],
+            "diagnostic_identities": frozen["diagnostic_identities"],
+        },
+        "core_identity_errors": core_identity_errors,
         "gates": gates,
         "stages": stages,
         "write_errors": write_errors,
     }
     try:
         _write_json(terminal / "qualification-status.json", overall)
-        text_lines = [f"qualification_status={overall['qualification_status']}"]
+        text_lines = [
+            f"qualification_status={overall['qualification_status']}",
+            f"study_frontier={frozen['frontier']}",
+            f"candidate_release_tag={frozen['release_tag']}",
+            f"engine_commit={frozen['engine_commit']}",
+            f"engine_tree={frozen['engine_tree']}",
+        ]
         for name, status in gates.items():
             text_lines.append(f"gate_{name}={status}")
         for name, row in stages.items():
@@ -462,6 +676,8 @@ def write_terminal_receipts(
                                f"stage_{name}_planned_trials={row['planned_trials']}",
                                f"stage_{name}_attempted_trials={row['attempted_trials']}",
                                f"stage_{name}_unattempted_trials={row['unattempted_trials']}"))
+        for err in core_identity_errors:
+            text_lines.append(f"core_identity_error={err}")
         if write_errors:
             text_lines.extend("receipt_write_error=" + error for error in write_errors)
         (terminal / "qualification-status.txt").write_text("\n".join(text_lines) + "\n", encoding="utf-8")
@@ -492,12 +708,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     fetch = commands.add_parser("fetch-release")
+    fetch.add_argument("--role", choices=("candidate", "baseline"), default="candidate")
     fetch.add_argument("--output", type=pathlib.Path, required=True)
     download = commands.add_parser("download-asset")
+    download.add_argument("--role", choices=("candidate", "baseline"), default="candidate")
     download.add_argument("--metadata", type=pathlib.Path, required=True)
     download.add_argument("--sha256", required=True)
     download.add_argument("--size", type=int, required=True)
     download.add_argument("--output", type=pathlib.Path, required=True)
+    extract = commands.add_parser("extract-qualification-archive")
+    extract.add_argument("--archive", type=pathlib.Path, required=True)
+    extract.add_argument("--sha256", required=True)
+    extract.add_argument("--target", choices=("gnu", "musl"), required=True)
+    extract.add_argument("--destination", type=pathlib.Path, required=True)
     linkage = commands.add_parser("verify-linkage")
     linkage.add_argument("--binary", type=pathlib.Path, required=True)
     linkage.add_argument("--target", required=True)
@@ -516,12 +739,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "fetch-release":
-            fetch_release_metadata(args.output)
-            print(f"release_metadata=VERIFIED path={args.output}")
+            fetch_release_metadata(args.output, role=args.role)
+            print(f"release_metadata=VERIFIED role={args.role} path={args.output}")
             return 0
         if args.command == "download-asset":
-            download_asset_by_sha(args.metadata, args.sha256, args.size, args.output)
-            print(f"asset=VERIFIED path={args.output} sha256={args.sha256} size={args.size}")
+            download_asset_by_sha(args.metadata, args.sha256, args.size, args.output, role=args.role)
+            print(f"asset=VERIFIED role={args.role} path={args.output} sha256={args.sha256} size={args.size}")
+            return 0
+        if args.command == "extract-qualification-archive":
+            result = extract_qualification_archive(args.archive, args.sha256, args.target, args.destination)
+            print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         if args.command == "verify-linkage":
             print(json.dumps(verify_elf_linkage(args.binary, args.target), sort_keys=True))

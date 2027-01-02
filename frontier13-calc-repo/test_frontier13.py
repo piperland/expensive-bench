@@ -197,19 +197,28 @@ def make_bundle(stage: str = "stage1") -> dict:
 class FrontierXIII1ContractTests(unittest.TestCase):
     def test_pinned_identities_are_exact_and_do_not_invent_source_ids(self) -> None:
         self.assertEqual(ARM_IDENTITIES["expensive_original"], {
-            "binary_sha256": "39acf0b8c7126d07647d0880619d85fd1524f633fdb004e694ca7338f9a9fa17",
-            "source_instrumentation_commit": "1d9a990e6290f3fa3bf346d078b80a054acdb540",
-        })
-        self.assertEqual(ARM_IDENTITIES["expensive_optimized"], {
             "binary_sha256": "e1c15097bb470731621f1fe950b148db17d9fb56ccc62c4de147d8cecf488ac6",
             "source_commit": "dab8657660b73e9d647eea1b1bff23207baa7531",
             "tree": "c657b14f485c16a4cccc17bd123b63c5f877e9dd",
+            "release_tag": "qualification-xiii.1-dab86576",
+            "release_asset": "coding_agent_eval-optimized",
+        })
+        self.assertEqual(ARM_IDENTITIES["expensive_optimized"], {
+            "binary_sha256": "f8effd2b4087d01991e272d9537540bc66cba38fbe22df52d7cc2b73833d3002",
+            "source_commit": "42bbc398ce147a800e6d11cb8216f8002b27b0a1",
+            "tree": "476ee27580881b3cc102b3e76840829826daaea8",
+            "release_tag": "qualification-xiv.1-42bbc398",
+            "release_asset": "coding_agent_eval",
         })
         self.assertNotIn("frozen_engine_commit", ARM_IDENTITIES["expensive_original"])
         self.assertEqual(DIAGNOSTIC_IDENTITIES["profile_baseline"], {
             "binary_sha256": "72e29711df9d0f22d5e4fd170fd50f493b6848814bb52357ae9f22546d730ebd",
             "source_instrumentation_commit": "3e2f8fffaf44b5a39fa568976ed3d0f8f4c0b43f",
+            "release_tag": "qualification-xiii.1-dab86576",
+            "release_asset": "coding_agent_eval-profiling-only",
         })
+        self.assertEqual(DIAGNOSTIC_IDENTITIES["optimized_physical_profiled"], ARM_IDENTITIES["expensive_optimized"])
+        self.assertEqual(DIAGNOSTIC_IDENTITIES["optimized_auto_profiled"], ARM_IDENTITIES["expensive_optimized"])
         fc = ARM_IDENTITIES["firecracker"]
         self.assertNotEqual(fc["archive_sha256"], fc["binary_sha256"])
         verify_firecracker_identity(fc["archive_sha256"], fc["binary_sha256"], "Firecracker v1.18.0")
@@ -240,7 +249,7 @@ class FrontierXIII1ContractTests(unittest.TestCase):
 
     def test_primary_runtime_config_does_not_leak_b_only_settings_to_a(self) -> None:
         self.assertEqual(ARM_CONFIGS["expensive_original"]["environment"], {
-            "EXPENSIVE_WORK_DISK_COPY_MODE": None, "EXPENSIVE_PROFILE_PHASE": None,
+            "EXPENSIVE_WORK_DISK_COPY_MODE": "physical", "EXPENSIVE_PROFILE_PHASE": None,
         })
         self.assertEqual(ARM_CONFIGS["expensive_optimized"]["environment"], {
             "EXPENSIVE_WORK_DISK_COPY_MODE": "physical", "EXPENSIVE_PROFILE_PHASE": None,
@@ -286,7 +295,7 @@ class FrontierXIII1ContractTests(unittest.TestCase):
         bundle["trials"][0]["diagnostic_memory_stat_samples"] = []
         self.assertFalse(validate_three_arm_bundle(bundle)["valid"])
         bundle = make_bundle("primary")
-        bundle["schedule"][0]["environment"]["EXPENSIVE_WORK_DISK_COPY_MODE"] = "physical"
+        bundle["schedule"][0]["environment"]["EXPENSIVE_WORK_DISK_COPY_MODE"] = "auto"
         self.assertFalse(validate_three_arm_bundle(bundle)["valid"])
 
     def test_diagnostic_stage_is_noncompetitive_and_excluded_from_statistics(self) -> None:
@@ -356,7 +365,7 @@ class FrontierXIII1ContractTests(unittest.TestCase):
         }
         env_a = bind_arm_environment(hostile, "expensive_original", "primary")
         env_b = bind_arm_environment(hostile, "expensive_optimized", "primary")
-        self.assertNotIn("EXPENSIVE_WORK_DISK_COPY_MODE", env_a)
+        self.assertEqual(env_a["EXPENSIVE_WORK_DISK_COPY_MODE"], "physical")
         self.assertNotIn("EXPENSIVE_PROFILE_PHASE", env_a)
         self.assertEqual(env_b["EXPENSIVE_WORK_DISK_COPY_MODE"], "physical")
         self.assertNotIn("EXPENSIVE_PROFILE_PHASE", env_b)

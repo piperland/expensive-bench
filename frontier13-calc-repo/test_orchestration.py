@@ -68,14 +68,18 @@ def package_fixture(root: pathlib.Path, target: str) -> tuple[pathlib.Path, path
         }
     manifest = {
         "schema_version": 1,
-        "archive": f"offline-{target}.tar.gz",
+        "archive": orch.ARCHIVE_NAMES[target],
         "kind": "kvm-qualification-suite-no-kernel",
-        "branch": "recovery/frontier-vii-efficiency",
+        "frontier": orch.STUDY_FRONTIER,
+        "branch": orch.ENGINE_BRANCH,
         "commit": orch.ENGINE_COMMIT,
         "tree": orch.ENGINE_TREE,
         "target": "x86_64-unknown-linux-gnu" if target == "gnu" else "x86_64-unknown-linux-musl",
         "files": files,
         "omitted_vmlinux_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest(),
+        "kvm_hardware_tests_expected": orch.KVM_HARDWARE_TESTS_EXPECTED_PER_TARGET,
+        "parent_frontier_xiii_1_commit": orch.PARENT_FRONTIER_XIII_1_COMMIT,
+        "parent_frontier_xiv_commit": orch.PARENT_FRONTIER_XIV_COMMIT,
     }
     (package / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return package, kernel, local_fixture_hashes
@@ -103,8 +107,9 @@ class FrontierXIII1OrchestrationTests(unittest.TestCase):
         release = release_metadata()
         validated = orch.validate_release_metadata(release)
         self.assertEqual(set(validated), set(orch.EXPECTED_ASSETS))
-        self.assertEqual(orch.RELEASE_TARGET, "f092d133a403de5e9db21d8d6b55717f916bcb09")
-        self.assertEqual(len(orch.EXPECTED_ASSETS), 4)
+        self.assertEqual(orch.RELEASE_TAG, "qualification-xiv.1-42bbc398")
+        self.assertEqual(orch.RELEASE_TARGET, "067da4e160d6285c3203dd0e7fb9acbfc2d47ba4")
+        self.assertEqual(len(orch.EXPECTED_ASSETS), 3)
 
     def test_old_red_missing_metadata_then_current_fetch_validate_and_consume(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -244,13 +249,17 @@ class FrontierXIII1OrchestrationTests(unittest.TestCase):
 
             legacy_result = fake_run_suite(package_gnu / "kvm_integration", 12, {}, root / "legacy-red.log")
             self.assertEqual(legacy_result["status"], "FAIL", "old invocation omitted fixture bindings")
+            gnu_bins = {n: orch.sha256_file(package_gnu / n) for n in ("expensive", "kvm_integration", "adversarial", "vertical_slice")}
+            musl_bins = {n: orch.sha256_file(package_musl / n) for n in ("expensive", "kvm_integration", "adversarial", "vertical_slice")}
             with mock.patch.object(orch, "QUALIFICATION_KERNEL_SHA256", orch.sha256_file(kernel_gnu)), \
-                    mock.patch.dict(orch.FIXTURE_SHA256, gnu_hashes):
+                    mock.patch.dict(orch.FIXTURE_SHA256, gnu_hashes), \
+                    mock.patch.dict(orch.TARGET_BINARY_SHA256, {"gnu": gnu_bins, "musl": musl_bins}):
                 result_gnu = orch.run_core_target(
                     package_gnu, kernel_gnu, root / "out-gnu", "gnu", doctor_dir, fake_run_suite
                 )
             with mock.patch.object(orch, "QUALIFICATION_KERNEL_SHA256", orch.sha256_file(kernel_musl)), \
-                    mock.patch.dict(orch.FIXTURE_SHA256, musl_hashes):
+                    mock.patch.dict(orch.FIXTURE_SHA256, musl_hashes), \
+                    mock.patch.dict(orch.TARGET_BINARY_SHA256, {"gnu": gnu_bins, "musl": musl_bins}):
                 result_musl = orch.run_core_target(
                     package_musl, kernel_musl, root / "out-musl", "musl", doctor_dir, fake_run_suite
                 )
@@ -280,8 +289,10 @@ class FrontierXIII1OrchestrationTests(unittest.TestCase):
             (doctor_dir / "musl-expensive-doctor-status.txt").write_text(
                 "target=musl\nexit_code=1\nstatus=FAILED\n", encoding="utf-8"
             )
+            gnu_bins = {n: orch.sha256_file(package / n) for n in ("expensive", "kvm_integration", "adversarial", "vertical_slice")}
             with mock.patch.object(orch, "QUALIFICATION_KERNEL_SHA256", orch.sha256_file(kernel)), \
-                    mock.patch.dict(orch.FIXTURE_SHA256, hashes):
+                    mock.patch.dict(orch.FIXTURE_SHA256, hashes), \
+                    mock.patch.dict(orch.TARGET_BINARY_SHA256, {"gnu": gnu_bins}):
                 with self.assertRaisesRegex(ValueError, "doctor preflight"):
                     orch.run_core_target(package, kernel, root / "bad-doctor-out", "gnu", doctor_dir, fake)
 
@@ -293,7 +304,8 @@ class FrontierXIII1OrchestrationTests(unittest.TestCase):
                 return {"status": "FAIL", "expected": count, "exit_code": 1, "timed_out": False,
                         "log_overflow": False, "result_lines": [("FAILED", str(count), "1", "0")]}
             with mock.patch.object(orch, "QUALIFICATION_KERNEL_SHA256", orch.sha256_file(kernel)), \
-                    mock.patch.dict(orch.FIXTURE_SHA256, hashes):
+                    mock.patch.dict(orch.FIXTURE_SHA256, hashes), \
+                    mock.patch.dict(orch.TARGET_BINARY_SHA256, {"gnu": gnu_bins}):
                 result = orch.run_core_target(package, kernel, root / "failed-suite", "gnu", doctor_dir, failed_suite)
             self.assertEqual(result["status"], "FAILED")
 
